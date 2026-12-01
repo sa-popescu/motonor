@@ -13,6 +13,7 @@ export const USAGE_EVENTS = [
   ['view:traseu', 'Ecran: Plan cu opriri'],
   ['view:acum', 'Ecran: Vreme, prognoza'],
   ['view:harta', 'Ecran: Vreme, harta'],
+  ['view:prognoza', 'Ecran: prognoza zilei (din notificare)'],
   ['view:ture', 'Ecran: Ture'],
   ['view:eu', 'Ecran: Eu'],
   ['view:live', 'Ecran: locația live a cuiva'],

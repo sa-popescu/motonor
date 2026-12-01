@@ -231,19 +231,39 @@ self.addEventListener('push', (event) => {
   );
 });
 
+/**
+ * Brings the app to the front on ``target``. An open window is told to go
+ * there by message (the app moves its hash: a same-page link, so no reload),
+ * and is also navigated where the browser allows it; any step that fails
+ * (focus refused, a window this worker does not control) falls back to a new
+ * window, so a tap always lands somewhere.
+ */
+async function openApp(target: string): Promise<void> {
+  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  const mine = windows.filter((client) => new URL(client.url).origin === self.location.origin);
+  // The app's own (installed) window first, then any tab of the site.
+  const client = mine.find((c) => c.visibilityState === 'visible') ?? mine[0];
+  if (client) {
+    try {
+      client.postMessage({ type: 'OPEN_URL', url: target });
+      const focused = await client.focus();
+      if (new URL(focused.url).href !== target) {
+        try {
+          await focused.navigate(target);
+        } catch {
+          // Not controlled by this worker: the message above moves it instead.
+        }
+      }
+      return;
+    } catch (err) {
+      console.warn('[sw] could not focus the open window, opening a new one', err);
+    }
+  }
+  await self.clients.openWindow(target);
+}
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const target = new URL((event.notification.data as { url?: string } | null)?.url ?? '/#/acum', self.location.origin).href;
-  event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clients) => {
-      for (const client of clients) {
-        if (new URL(client.url).origin === self.location.origin) {
-          await client.focus();
-          if ('navigate' in client) await (client as WindowClient).navigate(target);
-          return;
-        }
-      }
-      await self.clients.openWindow(target);
-    }),
-  );
+  event.waitUntil(openApp(target));
 });

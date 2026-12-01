@@ -72,8 +72,20 @@ function watchForUpdates(): void {
   }, CHECK_EVERY_MS);
 }
 
+/** A tap on a notification (sw.ts openApp) asks the open window to go to its page. */
+function followNotificationTaps(): void {
+  navigator.serviceWorker.addEventListener('message', (event: MessageEvent) => {
+    const data = event.data as { type?: string; url?: string } | null;
+    if (data?.type !== 'OPEN_URL' || !data.url) return;
+    const url = new URL(data.url, window.location.origin);
+    if (url.origin !== window.location.origin) return;
+    if (url.hash && url.hash !== window.location.hash) window.location.hash = url.hash;
+  });
+}
+
 export function initServiceWorker(): void {
   if (!('serviceWorker' in navigator) || import.meta.env.DEV) return;
+  followNotificationTaps();
   openedAt = Date.now();
   updateServiceWorker = registerSW({
     immediate: true,

@@ -1,0 +1,150 @@
+/* The daily forecast page (#/prognoza). */
+
+.daily {
+  padding-bottom: 24px;
+}
+
+.daily-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+}
+
+.daily-head__title {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: 0.02em;
+}
+
+.daily-head__sub {
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.daily-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.daily-lines {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.daily-line {
+  display: grid;
+  grid-template-columns: 20px 1fr;
+  gap: 12px;
+  align-items: start;
+  font-size: 16px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.daily-line > svg {
+  margin-top: 2px;
+  color: var(--muted);
+}
+
+.daily-line--precipitation > svg {
+  color: var(--rain-ink);
+}
+
+.daily-line--ride > svg {
+  color: var(--accent);
+}
+
+.daily-hours {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.daily-table-card {
+  padding: 4px 0;
+  overflow: hidden;
+}
+
+.daily-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.daily-table th,
+.daily-table td {
+  padding: 8px 6px;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.daily-table thead th {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-2);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.daily-table th:first-child,
+.daily-table td:first-child {
+  padding-left: 16px;
+}
+
+.daily-table th:last-child,
+.daily-table td:last-child {
+  padding-right: 16px;
+}
+
+.daily-table tbody th[scope='row'] {
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.daily-table__group th {
+  padding-top: 14px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  border-top: 1px solid var(--line);
+}
+
+.daily-table__night {
+  background: var(--night);
+}
+
+.daily-table__sub {
+  display: block;
+  font-size: 12px;
+  color: var(--muted-2);
+}
+
+.daily-table__dry {
+  color: var(--dim);
+}
+
+.daily-table__score {
+  text-align: right !important;
+  font-weight: 600;
+}
+
+.daily-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+@media (min-width: 1024px) {
+  .daily {
+    max-width: 760px;
+  }
+}
