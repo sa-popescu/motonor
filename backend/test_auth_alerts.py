@@ -1171,8 +1171,25 @@ class DatabaseOutageTests(_Base):
     def test_other_failures_are_not_dressed_up_as_an_outage(self) -> None:
         # A bug must stay a loud 500, not become "try again later".
         with mock.patch.object(aa, "_connect", side_effect=ValueError("not a database problem")):
-            with self.assertRaises(ValueError):
-                self.client.get("/hazards?lat=44.43&lon=26.10")
+            with self.assertLogs("motonor", level="ERROR") as logs:
+                response = self.client.get("/hazards?lat=44.43&lon=26.10")
+        self.assertEqual(response.status_code, 500, response.text)
+        self.assertEqual(response.json()["detail"], aa.SERVER_ERROR_DETAIL)
+        self.assertIn("not a database problem", "\n".join(logs.output))
+
+    def test_a_500_keeps_the_cors_headers(self) -> None:
+        # A 500 raised outside the CORS layer reaches the app as a failed
+        # connection: "Nu am putut contacta serverul" for what is a server bug.
+        from fastapi.middleware.cors import CORSMiddleware
+
+        app = FastAPI()
+        app.add_middleware(CORSMiddleware, allow_origins=["https://motonor.bluemouse.cc"], allow_headers=["*"])
+        app.include_router(aa.router)
+        client = TestClient(app, raise_server_exceptions=False)
+        with mock.patch.object(aa, "_connect", side_effect=ValueError("not a database problem")):
+            response = client.get("/hazards?lat=44.43&lon=26.10", headers={"Origin": "https://motonor.bluemouse.cc"})
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.headers.get("access-control-allow-origin"), "https://motonor.bluemouse.cc")
 
     def test_a_statement_error_is_not_an_outage(self) -> None:
         self.assertTrue(aa.is_database_outage(self.BLOCKED))
