@@ -13,6 +13,7 @@ giving more accurate results than any single source alone.
 """
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -2267,22 +2268,36 @@ async def _fetch_pirate_weather(
 # logs of November 2026: some 500 answers on the 1st to the 5th, then "Request
 # limit reached" until the month ended, midnight included). So the requests are
 # rationed: only the screen of the place being looked at asks (get_weather with
-# stations=False, for the forecast of route points, leaves it out), the list
-# of stations near an area is kept for a week, a station's reading is asked
-# for again only once it is too old to count, and the app spends at most
-# WXM_DAILY_BUDGET requests a UTC day, which lasts the month.
+# stations=False, for the forecast of route points, leaves it out), and the app
+# spends at most WXM_DAILY_BUDGET requests a UTC day, which lasts the month.
+#
+# The day's requests are also spread over the hours riders use the app, not
+# spent first come first served: by 09:00 on 1 December 2026 the whole day was
+# gone. A few are there at once (WXM_BURST, enough to open the app in a new
+# area), the rest come in evenly from _WXM_DAY_START_H to _WXM_DAY_END_H UTC
+# (06:00 to 22:00 in Romania in winter). And what was asked is kept in the
+# database, not only in the memory of one Cloud Run instance: a cold start, a
+# second instance or a deploy used to ask for the station list and the reading
+# all over again.
 WXM_DAILY_BUDGET = 15
+WXM_BURST = 3
+_WXM_DAY_START_H = 4
+_WXM_DAY_END_H = 20
 _WXM_NEAR_TTL_S = 7 * 86400
-# A reading is asked for again at most this often, even when it went stale sooner.
-_WXM_MIN_REFETCH_S = 30 * 60
-# Nearby stations by area (the ~5 km cache cell): cell -> (monotonic time, active stations).
+# A reading this old is worth asking for again, when the day's allowance has one.
+_WXM_REFRESH_AFTER_S = 30 * 60
+# Nearby stations by area (the ~5 km cache cell): cell -> (wall-clock time, active stations).
 _wxm_near_cache: dict[tuple, tuple[float, list[dict[str, Any]]]] = {}
-# The latest reading by station: station id -> (monotonic time, payload).
+# The latest reading by station: station id -> (wall-clock time asked, payload).
 _wxm_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 # Requests spent by UTC day, and whether the persisted count was read in this process.
 _wxm_spent: dict[str, int] = {}
 _wxm_spent_loaded: bool = False
 _WXM_SPENT_KEY = "wxm_spent"
+_WXM_NEAR_KEY = "wxm_near:{0},{1}"
+_WXM_OBS_KEY = "wxm_obs:{0}"
+# One ask per area at a time: two screens opening together share one request.
+_wxm_locks: dict[tuple, asyncio.Lock] = {}
 
 # Global rate-limit backoff for external APIs (WeatherXM, Netatmo).
 # Persisted in the Turso DB (app_state table) so it survives Cloud Run cold
@@ -2384,8 +2399,28 @@ def _wxm_distance_km(station: dict[str, Any], lat: float, lon: float) -> float:
     return _haversine_km(lat, lon, s_lat, s_lon)
 
 
-async def _wxm_take_budget() -> bool:
-    """Spend one request of today's budget; False when it is spent. Kept across instances when Turso answers."""
+def _wxm_allowance(now: float | None = None) -> int:
+    """How many of today's requests may be spent by this moment (UTC)."""
+    moment = datetime.fromtimestamp(now if now is not None else time.time(), tz=timezone.utc)
+    hours = moment.hour + moment.minute / 60 + moment.second / 3600
+    span = _WXM_DAY_END_H - _WXM_DAY_START_H
+    frac = min(1.0, max(0.0, (hours - _WXM_DAY_START_H) / span))
+    return min(WXM_DAILY_BUDGET, WXM_BURST + math.floor((WXM_DAILY_BUDGET - WXM_BURST) * frac + 1e-9))
+
+
+def _wxm_next_request_at(used: int, now: float | None = None) -> float:
+    """When the request after `used` becomes available (Unix time)."""
+    moment = now if now is not None else time.time()
+    if used >= WXM_DAILY_BUDGET:
+        return _wxm_quota_reset_at(moment)
+    midnight = datetime.fromtimestamp(moment, tz=timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    frac = (used + 1 - WXM_BURST) / (WXM_DAILY_BUDGET - WXM_BURST)
+    hours = _WXM_DAY_START_H + frac * (_WXM_DAY_END_H - _WXM_DAY_START_H)
+    return max(moment, math.ceil(midnight.timestamp() + hours * 3600))
+
+
+async def _wxm_spent_today() -> int:
+    """Requests spent today, read from the database once per process."""
     global _wxm_spent_loaded
     day = _wxm_day()
     if not _wxm_spent_loaded:
@@ -2395,13 +2430,76 @@ async def _wxm_take_budget() -> bool:
             if stored_day == day and count.isdigit():
                 _wxm_spent[day] = max(_wxm_spent.get(day, 0), int(count))
         _wxm_spent_loaded = True
-    used = _wxm_spent.get(day, 0)
+    return _wxm_spent.get(day, 0)
+
+
+async def _wxm_take_budget() -> tuple[bool, str | None, float | None]:
+    """Spend one request if the day's allowance has one by now.
+
+    Returns (spent, reason, retry_at): reason "budget" when the day's
+    requests are all spent, "paced" when the next one only comes later today.
+    """
+    day = _wxm_day()
+    used = await _wxm_spent_today()
     if used >= WXM_DAILY_BUDGET:
-        return False
+        return False, "budget", _wxm_quota_reset_at()
+    if used >= _wxm_allowance():
+        return False, "paced", _wxm_next_request_at(used)
     _wxm_spent.clear()
     _wxm_spent[day] = used + 1
     await asyncio.to_thread(_backoff_write_str, _WXM_SPENT_KEY, f"{day}:{used + 1}")
-    return True
+    return True, None, None
+
+
+def _wxm_slim_station(station: dict[str, Any]) -> dict[str, Any]:
+    """What is kept of a station from stations/near: enough to pick and name it."""
+    return {k: station[k] for k in ("id", "name", "distance", "location", "lat", "lon", "lastDayQod") if k in station}
+
+
+async def _wxm_load_near(cell: tuple) -> tuple[float, list[dict[str, Any]]] | None:
+    """The area's station list, from memory or from the database."""
+    near = _wxm_near_cache.get(cell)
+    if near is None:
+        stored = await asyncio.to_thread(_backoff_read_str, _WXM_NEAR_KEY.format(*cell))
+        try:
+            data = json.loads(stored) if stored else None
+            if isinstance(data, dict) and isinstance(data.get("stations"), list):
+                near = (float(data["t"]), [st for st in data["stations"] if isinstance(st, dict)])
+                _wxm_near_cache[cell] = near
+        except (ValueError, TypeError, KeyError):
+            near = None
+    if near is not None and time.time() - near[0] >= _WXM_NEAR_TTL_S:
+        return None
+    return near
+
+
+async def _wxm_load_reading(station_id: str) -> tuple[float, dict[str, Any] | None] | None:
+    """A station's last reading, from memory or from the database."""
+    cached = _wxm_cache.get(station_id)
+    if cached is not None:
+        return cached
+    stored = await asyncio.to_thread(_backoff_read_str, _WXM_OBS_KEY.format(station_id))
+    try:
+        data = json.loads(stored) if stored else None
+        if isinstance(data, dict) and "t" in data:
+            cached = (float(data["t"]), data.get("payload") if isinstance(data.get("payload"), dict) else None)
+            _wxm_cache[station_id] = cached
+    except (ValueError, TypeError):
+        cached = None
+    return cached
+
+
+def _wxm_reading_age_s(wxm_data: Any) -> float | None:
+    """How old a payload's observation is, in seconds; None when undated."""
+    if not isinstance(wxm_data, dict):
+        return None
+    obs = wxm_data.get("observation", wxm_data)
+    if not isinstance(obs, dict):
+        return None
+    observed_at = _parse_observation_time(obs.get("timestamp") or obs.get("ts"))
+    if observed_at is None:
+        return None
+    return (datetime.now(timezone.utc) - observed_at).total_seconds()
 
 
 async def _fetch_weatherxm(
@@ -2411,17 +2509,24 @@ async def _fetch_weatherxm(
     """The nearest WeatherXM PRO station's latest observation, within the budget.
 
     The stations near an area are asked for once a week; a station's reading
-    is served from memory until it is too old to count (and then asked for at
-    most every _WXM_MIN_REFETCH_S). Every request to WeatherXM spends one of
-    the day's WXM_DAILY_BUDGET; with none left, the source says it is paused
-    until the next UTC day.
+    is asked for again once it is _WXM_REFRESH_AFTER_S old and the day's
+    allowance has a request left by now. Both are kept in the database, so
+    every instance shares them. Without a request to spend, the last reading
+    is served while it is young enough to count.
     """
     if not api_key:
         return None
-
-    global _wxm_backoff_until, _wxm_backoff_loaded
     cell = _coord_key(lat, lon)
-    now = time.monotonic()
+    lock = _wxm_locks.setdefault(cell, asyncio.Lock())
+    async with lock:
+        return await _fetch_weatherxm_locked(lat, lon, api_key, client, radius_m, cell)
+
+
+async def _fetch_weatherxm_locked(
+    lat: float, lon: float, api_key: str, client: httpx.AsyncClient,
+    radius_m: int, cell: tuple,
+) -> dict | None:
+    global _wxm_backoff_until, _wxm_backoff_loaded
 
     def note(reason: str, retry_at: float | None = None, detail: str | None = None) -> None:
         """Remember why this cell got nothing, for the sources screen."""
@@ -2445,14 +2550,14 @@ async def _fetch_weatherxm(
         return True
 
     async def may_ask() -> bool:
-        """Not refused lately, and today's budget not spent; says why otherwise."""
+        """Not refused lately, and the day's allowance has one now; says why otherwise."""
         if time.time() < _wxm_backoff_until:
             note("rate-limited", _wxm_month_reset_at())
             return False
-        if not await _wxm_take_budget():
-            note("budget", _wxm_quota_reset_at())
-            return False
-        return True
+        spent, reason, retry_at = await _wxm_take_budget()
+        if not spent:
+            note(reason or "budget", retry_at)
+        return spent
 
     # Load the persisted expiry from Turso once per process, so a cold-started
     # instance inherits it instead of asking again at once.
@@ -2463,8 +2568,8 @@ async def _fetch_weatherxm(
         _wxm_backoff_loaded = True
 
     try:
-        near = _wxm_near_cache.get(cell)
-        if near is None or now - near[0] >= _WXM_NEAR_TTL_S:
+        near = await _wxm_load_near(cell)
+        if near is None:
             if not await may_ask():
                 return None
             resp = await client.get(
@@ -2484,9 +2589,12 @@ async def _fetch_weatherxm(
                 return None
             payload = resp.json()
             stations = payload.get("stations", payload) if isinstance(payload, dict) else payload
-            active = [st for st in stations if isinstance(st, dict) and st.get("lastDayQod", 0) > 0]
-            near = (now, active)
+            active = [_wxm_slim_station(st) for st in stations
+                      if isinstance(st, dict) and (st.get("lastDayQod") or 0) > 0]
+            near = (time.time(), active)
             _wxm_near_cache[cell] = near
+            await asyncio.to_thread(_backoff_write_str, _WXM_NEAR_KEY.format(*cell),
+                                    json.dumps({"t": near[0], "stations": active}))
             if not active:
                 note("none-nearby" if stations else "no-stations")
                 return None
@@ -2500,12 +2608,20 @@ async def _fetch_weatherxm(
             note("none-nearby")
             return None
 
-        cached = _wxm_cache.get(station_id)
-        if cached is not None and (now - cached[0] < _WXM_MIN_REFETCH_S or not _wxm_observation_is_stale(cached[1])):
-            if cached[1] is not None:
+        cached = await _wxm_load_reading(station_id)
+        if cached is not None:
+            age = _wxm_reading_age_s(cached[1])
+            recently_asked = time.time() - cached[0] < _WXM_REFRESH_AFTER_S
+            if cached[1] is None and recently_asked:
+                return None
+            if cached[1] is not None and (recently_asked or (age is not None and age < _WXM_REFRESH_AFTER_S)):
                 _wxm_note.pop(cell, None)
-            return cached[1]
+                return cached[1]
         if not await may_ask():
+            # No request to spend now: the last reading still counts while young enough.
+            if cached is not None and cached[1] is not None and not _wxm_observation_is_stale(cached[1]):
+                _wxm_note.pop(cell, None)
+                return cached[1]
             return None
         obs_resp = await client.get(
             f"{WEATHERXM_PRO_BASE}/stations/{station_id}/latest",
@@ -2520,13 +2636,16 @@ async def _fetch_weatherxm(
             return None
         if not obs_resp.is_success:
             note(f"http-{obs_resp.status_code}", detail=_upstream_detail(obs_resp))
-            _wxm_cache[station_id] = (now, None)
+            _wxm_cache[station_id] = (time.time(), None)
             return None
         result = obs_resp.json()
         if isinstance(result, dict):
             result.setdefault("station", station)
         _wxm_note.pop(cell, None)
-        _wxm_cache[station_id] = (now, result)
+        asked = time.time()
+        _wxm_cache[station_id] = (asked, result)
+        await asyncio.to_thread(_backoff_write_str, _WXM_OBS_KEY.format(station_id),
+                                json.dumps({"t": asked, "payload": result}))
         return result
     except Exception as exc:
         note("error")
@@ -2543,7 +2662,9 @@ _WXM_ICON_TO_WMO: dict[str, int] = {
 }
 
 # A station reading older than this is not "current" conditions any more.
-WXM_MAX_OBSERVATION_AGE_S = 30 * 60
+# The same limit as an airport's METAR: a station reading up to 75 minutes old
+# still says what the air is doing, and lets the day's few requests go further.
+WXM_MAX_OBSERVATION_AGE_S = 75 * 60
 
 
 def _to_float(value: Any) -> float | None:
@@ -5082,11 +5203,13 @@ def _weatherxm_row(
                          if isinstance(retry_at, (int, float)) else None),
             "detail": detail,
         }
-    if reason == "budget":
+    if reason in ("budget", "paced"):
         retry_at = (note or {}).get("retry_at")
         return {
             "id": "weatherxm",
             "status": "paused",
+            # "paced": the next request of the day comes later today, not tomorrow.
+            "reason": reason,
             "retry_at": (datetime.fromtimestamp(retry_at, tz=timezone.utc).isoformat()
                          if isinstance(retry_at, (int, float)) else None),
         }

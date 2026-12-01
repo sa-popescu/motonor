@@ -566,7 +566,7 @@ class WeatherXMTests(unittest.TestCase):
 
     def test_stale_observation_is_rejected(self) -> None:
         now = datetime.now(timezone.utc)
-        stale = {"observation": {"timestamp": (now - timedelta(minutes=45)).isoformat(),
+        stale = {"observation": {"timestamp": (now - timedelta(minutes=90)).isoformat(),
                                  "temperature": 30.0}}
         self.assertIsNone(_normalize_wxm_current(stale))
         self.assertIsNone(_normalize_wxm_current({"observation": {"temperature": 30.0}}))
@@ -771,39 +771,126 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
         ws._wxm_note.clear()
         ws._wxm_spent.clear()
 
+    def _wxm_store(self) -> tuple[dict[str, str], Any]:
+        """A stand-in for the database's app_state, and the patches that route to it."""
+        store: dict[str, str] = {}
+        patches = (
+            patch.object(ws, "_wxm_backoff_loaded", True), patch.object(ws, "_wxm_backoff_until", 0.0),
+            patch.object(ws, "_wxm_spent_loaded", True),
+            patch.object(ws, "_backoff_read_str", lambda key: store.get(key)),
+            patch.object(ws, "_backoff_write_str", lambda key, value: store.__setitem__(key, value)),
+        )
+        return store, patches
+
     async def test_weatherxm_spends_its_requests_sparingly(self) -> None:
         self._reset_weatherxm()
         now = datetime.now(timezone.utc)
         fresh = {"observation": {"timestamp": now.isoformat(), "temperature": 21.0}}
-        stale = {"observation": {"timestamp": (now - timedelta(minutes=45)).isoformat(), "temperature": 30.0}}
+        older = {"observation": {"timestamp": (now - timedelta(minutes=45)).isoformat(), "temperature": 30.0}}
         paths: list[str] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
             paths.append(request.url.path)
             if request.url.path.endswith("/stations/near"):
-                return httpx.Response(200, json={"stations": [{"id": "s1", "lastDayQod": 0.9}]})
+                return httpx.Response(200, json={"stations": [{"id": "s1", "lastDayQod": 0.9, "extra": "x" * 50}]})
             return httpx.Response(200, json=fresh)
 
+        store, patches = self._wxm_store()
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            with patch.object(ws, "_wxm_backoff_loaded", True), patch.object(ws, "_wxm_backoff_until", 0.0), \
-                 patch.object(ws, "_wxm_spent_loaded", True), patch.object(ws, "_backoff_write_str", lambda *a: None):
+            with patches[0], patches[1], patches[2], patches[3], patches[4], \
+                 patch.object(ws, "_wxm_allowance", lambda now=None: ws.WXM_DAILY_BUDGET):
                 first = await ws._fetch_weatherxm(44.43, 26.10, "key", client)
                 # The same area again, and a point next to it: from memory, no request.
                 self.assertIs(await ws._fetch_weatherxm(44.431, 26.101, "key", client), first)
                 self.assertEqual(len(paths), 2)
-                # A reading gone stale is asked for again, but not within half an hour of the last ask.
-                ws._wxm_cache["s1"] = (time.monotonic() - 120, stale)
-                self.assertIs(await ws._fetch_weatherxm(44.43, 26.10, "key", client), stale)
-                ws._wxm_cache["s1"] = (time.monotonic() - 3600, stale)
+                # A reading asked for lately is not asked for again, even when it is older.
+                ws._wxm_cache["s1"] = (time.time() - 120, older)
+                self.assertIs(await ws._fetch_weatherxm(44.43, 26.10, "key", client), older)
+                ws._wxm_cache["s1"] = (time.time() - 3600, older)
                 again = await ws._fetch_weatherxm(44.43, 26.10, "key", client)
+                # A new instance (memory empty) finds both in the database: no request.
+                ws._wxm_cache.clear()
+                ws._wxm_near_cache.clear()
+                self.assertEqual((await ws._fetch_weatherxm(44.43, 26.10, "key", client))["observation"],
+                                 fresh["observation"])
         # The station list was asked for once; each reading cost one request.
         self.assertEqual(sum(p.endswith("/stations/near") for p in paths), 1)
         self.assertEqual(len(paths), 3)
         self.assertEqual(again["observation"], fresh["observation"])
-        # The station that answered rides along, for the sources screen.
+        # The station that answered rides along, for the sources screen; only what is needed is kept.
         self.assertEqual(again["station"]["id"], "s1")
+        self.assertNotIn("extra", again["station"])
         self.assertIsNotNone(_normalize_wxm_current(again))
         self.assertEqual(sum(ws._wxm_spent.values()), 3)
+        self.assertIn("wxm_obs:s1", store)
+
+    async def test_weatherxm_shares_one_request_between_screens_opened_together(self) -> None:
+        self._reset_weatherxm()
+        now = datetime.now(timezone.utc)
+        paths: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            paths.append(request.url.path)
+            await asyncio.sleep(0.01)
+            if request.url.path.endswith("/stations/near"):
+                return httpx.Response(200, json={"stations": [{"id": "s1", "lastDayQod": 0.9}]})
+            return httpx.Response(200, json={"observation": {"timestamp": now.isoformat()}})
+
+        _, patches = self._wxm_store()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with patches[0], patches[1], patches[2], patches[3], patches[4], \
+                 patch.object(ws, "_wxm_allowance", lambda now=None: ws.WXM_DAILY_BUDGET):
+                results = await asyncio.gather(*(ws._fetch_weatherxm(44.43, 26.10, "key", client) for _ in range(3)))
+        self.assertEqual(len(paths), 2)
+        self.assertTrue(all(r is not None for r in results))
+
+    async def test_weatherxm_spreads_the_day_and_keeps_the_last_reading(self) -> None:
+        self._reset_weatherxm()
+        now = datetime.now(timezone.utc)
+        kept = {"observation": {"timestamp": (now - timedelta(minutes=50)).isoformat(), "temperature": 5.0},
+                "station": {"id": "s1"}}
+        paths: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            paths.append(request.url.path)
+            return httpx.Response(200, json={})
+
+        _, patches = self._wxm_store()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with patches[0], patches[1], patches[2], patches[3], patches[4], \
+                 patch.object(ws, "_wxm_allowance", lambda now=None: 4):
+                ws._wxm_spent[ws._wxm_day()] = 4
+                ws._wxm_near_cache[ws._coord_key(44.43, 26.10)] = (time.time(), [{"id": "s1", "lastDayQod": 1}])
+                ws._wxm_cache["s1"] = (time.time() - 3600, kept)
+                # No request left for now: the 50-minute-old reading still counts.
+                self.assertIs(await ws._fetch_weatherxm(44.43, 26.10, "key", client), kept)
+                self.assertIsNotNone(_normalize_wxm_current(kept))
+                # Without a reading to fall back on, it says when the next request comes.
+                ws._wxm_cache.clear()
+                self.assertIsNone(await ws._fetch_weatherxm(44.43, 26.10, "key", client))
+        self.assertEqual(paths, [])
+        note = ws._wxm_note[ws._coord_key(44.43, 26.10)]
+        self.assertEqual(note["reason"], "paced")
+        row = ws._weatherxm_row(configured=True, raw=None, norm=None, note=note)
+        self.assertEqual((row["status"], row["reason"]), ("paused", "paced"))
+
+    def test_weatherxm_allowance_over_the_day(self) -> None:
+        day = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        at = lambda h, m=0: (day + timedelta(hours=h, minutes=m)).timestamp()  # noqa: E731
+        # A few at once, even at night; the rest come in through the day.
+        self.assertEqual(ws._wxm_allowance(at(1)), ws.WXM_BURST)
+        self.assertEqual(ws._wxm_allowance(at(7, 12)), ws.WXM_BURST + 2)
+        self.assertEqual(ws._wxm_allowance(at(12)), ws.WXM_BURST + 6)
+        self.assertEqual(ws._wxm_allowance(at(20)), ws.WXM_DAILY_BUDGET)
+        self.assertEqual(ws._wxm_allowance(at(23, 59)), ws.WXM_DAILY_BUDGET)
+        # Never fewer later than earlier, and the next one comes when promised.
+        values = [ws._wxm_allowance(at(0, m)) for m in range(0, 24 * 60, 7)]
+        self.assertEqual(values, sorted(values))
+        for used in range(ws.WXM_BURST, ws.WXM_DAILY_BUDGET):
+            when = ws._wxm_next_request_at(used, at(0))
+            self.assertGreater(ws._wxm_allowance(when), used)
+            self.assertLessEqual(ws._wxm_allowance(when - 60), used)
+        self.assertEqual(ws._wxm_next_request_at(ws.WXM_DAILY_BUDGET, at(10)), at(24))
 
     async def test_weatherxm_stops_at_the_daily_budget(self) -> None:
         self._reset_weatherxm()

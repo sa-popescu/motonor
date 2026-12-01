@@ -55,7 +55,7 @@ function detail(s: Strings, source: SourceStatus, nowMs: number, lang: Lang): st
           : fmt(s.retryAt, { time: at.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' }) }),
       );
     }
-    if (source.status === 'paused') parts.push(s.pausedWhy);
+    if (source.status === 'paused') parts.push(source.reason === 'paced' ? s.pacedWhy : s.pausedWhy);
     if (source.detail) parts.push(source.detail);
     return parts.length ? parts.join(' · ') : null;
   }
