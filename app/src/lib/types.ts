@@ -157,7 +157,7 @@ export interface SourceStatus {
   retry_at?: string | null;
   /** What the source itself said about the refusal. */
   detail?: string | null;
-  /** Why a source gave nothing (Netatmo): 'unavailable', 'token' or 'slow'. */
+  /** Why a source gave nothing (Netatmo): 'unavailable', 'token' or 'slow'; why WeatherXM is paused: 'budget' or 'paced'. */
   reason?: string | null;
   /** How many sensors agreed (Sensor.Community). */
   sensors?: number | null;
