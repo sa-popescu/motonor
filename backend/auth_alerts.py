@@ -494,8 +494,8 @@ class _TursoConn:
 def _connect() -> _TursoConn:
     if not TURSO_URL or not TURSO_TOKEN:
         raise RuntimeError("TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be set")
-    import libsql_experimental as libsql  # type: ignore
-    return _TursoConn(libsql.connect(TURSO_URL, auth_token=TURSO_TOKEN))
+    import turso_http  # not the libsql driver: it holds the GIL and froze the server (see turso_http)
+    return _TursoConn(turso_http.connect(TURSO_URL, auth_token=TURSO_TOKEN))
 
 
 def _row(row: Any) -> Any:
