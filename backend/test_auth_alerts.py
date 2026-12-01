@@ -1308,6 +1308,27 @@ class PushSendingTests(unittest.TestCase):
         self.assertGreater(captured["ttl"], 0)
         self.assertEqual(captured["subscription_info"]["endpoint"], sub["endpoint"])
 
+    def test_push_gives_up_connecting_quickly(self) -> None:
+        # From Cloud Run some connections to web.push.apple.com hang until the
+        # connect timeout; a short one lets the next address answer in time.
+        captured: dict[str, Any] = {}
+        sub = {"endpoint": "https://web.push.apple.com/QAbc", "p256dh": "key", "auth": "secret"}
+        with mock.patch.object(aa, "VAPID_PUBLIC_KEY", "public"), mock.patch.object(aa, "VAPID_PRIVATE_KEY", "private"), \
+                mock.patch("pywebpush.webpush", side_effect=lambda **kwargs: captured.update(kwargs)):
+            aa._send_push(sub, "Titlu", "Text", {"event": {}})
+        connect, read = captured["timeout"]
+        self.assertLessEqual(connect, 5)
+        self.assertGreaterEqual(read, connect)
+
+    def test_a_slow_push_is_logged_with_its_host(self) -> None:
+        sub = {"endpoint": "https://web.push.apple.com/QAbc", "p256dh": "key", "auth": "secret"}
+        clock = iter([100.0, 100.0 + aa.PUSH_SLOW_LOG_S + 1])
+        with mock.patch.object(aa, "VAPID_PUBLIC_KEY", "public"), mock.patch.object(aa, "VAPID_PRIVATE_KEY", "private"), \
+                mock.patch("pywebpush.webpush"), mock.patch.object(aa.time, "monotonic", side_effect=lambda: next(clock)), \
+                self.assertLogs("motonor.auth_alerts", level="WARNING") as logs:
+            aa._send_push(sub, "Titlu", "Text", {"event": {}})
+        self.assertIn("web.push.apple.com", logs.output[0])
+
     def test_push_error_detail_reads_the_service_reason(self) -> None:
         response = mock.Mock(status_code=400, text="", headers={"X-WNS-ERROR-DESCRIPTION": "Ttl value conflicts"})
         error = Exception("Push failed: 400 Bad Request")

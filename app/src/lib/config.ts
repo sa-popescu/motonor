@@ -8,6 +8,12 @@ export const API_BASE: string = (import.meta.env.VITE_API_BASE ?? LIVE_API).repl
 /** The backend answers within ~8 s by design; give the network a little on top. */
 export const WEATHER_TIMEOUT_MS = 12_000;
 export const DEFAULT_TIMEOUT_MS = 10_000;
+/**
+ * The two "send now" buttons (alert test, daily forecast) wait for the weather,
+ * the database and the push service one after the other, and a push to an
+ * iPhone has taken over 12 s from the server: give them time to finish.
+ */
+export const PUSH_SEND_TIMEOUT_MS = 40_000;
 
 export const FORECAST_DAYS = 14;
 export const AUTO_REFRESH_MS = 30 * 60_000;
