@@ -1,4 +1,4 @@
-import { API_BASE, DEFAULT_TIMEOUT_MS, FORECAST_DAYS, WEATHER_TIMEOUT_MS } from './config';
+import { API_BASE, DEFAULT_TIMEOUT_MS, FORECAST_DAYS, PUSH_ACTION_TIMEOUT_MS, WEATHER_TIMEOUT_MS } from './config';
 import type { ScoringMeta } from './scoring';
 import type {
   AlertPrefs,
@@ -228,9 +228,9 @@ export const api = {
   unsubscribePush: (token: string, endpoint: string): Promise<unknown> =>
     json('/me/push-subscriptions', { method: 'DELETE', token, query: { endpoint } }),
   checkNow: (token: string): Promise<CheckNowResponse> =>
-    json('/alerts/check-now', { method: 'POST', token, timeoutMs: WEATHER_TIMEOUT_MS }),
+    json('/alerts/check-now', { method: 'POST', token, timeoutMs: PUSH_ACTION_TIMEOUT_MS }),
   dailyForecastNow: (token: string): Promise<DailyForecastNowResponse> =>
-    json('/daily-forecast/send-now', { method: 'POST', token, timeoutMs: WEATHER_TIMEOUT_MS }),
+    json('/daily-forecast/send-now', { method: 'POST', token, timeoutMs: PUSH_ACTION_TIMEOUT_MS }),
 
   routes: async (token: string): Promise<SavedRoute[]> => (await json<{ routes: SavedRoute[] }>('/me/routes', { token })).routes,
   saveRoute: (

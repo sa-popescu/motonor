@@ -7,6 +7,7 @@ type CommonKey = keyof typeof COMMON.ro;
 
 const MESSAGE_KEY: Record<ErrorKind, CommonKey> = {
   network: 'errNetwork',
+  timeout: 'errTimeout',
   rateLimit: 'errRateLimit',
   wrongCredentials: 'errWrongCredentials',
   emailExists: 'errEmailExists',
