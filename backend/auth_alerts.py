@@ -37,8 +37,10 @@ from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse
 from fastapi.routing import APIRoute
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 import daily_forecast
@@ -369,6 +371,7 @@ class ResetPasswordPayload(BaseModel):
 # What the app is told while the database cannot be reached.
 DATABASE_DOWN_DETAIL = "Accounts, saved routes and hazard reports are temporarily unavailable. Weather still works."
 DATABASE_DOWN_RETRY_S = 300
+SERVER_ERROR_DETAIL = "Eroare pe server. Încearcă din nou."
 
 
 def is_database_outage(exc: BaseException) -> bool:
@@ -392,7 +395,8 @@ class _OutageAwareRoute(APIRoute):
 
     Without this every account, alert and hazard request fails as a bare 500,
     raised outside the CORS layer, so the app in the browser cannot even read
-    the status. Anything that is not an outage is raised again untouched.
+    the status. Any other unexpected error is logged and answered as a JSON
+    500, for the same reason.
     """
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
@@ -401,11 +405,16 @@ class _OutageAwareRoute(APIRoute):
         async def guarded(request: Request) -> Response:
             try:
                 return await handler(request)
-            except HTTPException:
+            except (StarletteHTTPException, RequestValidationError):
+                # The app's own exception handlers answer these (4xx, 422).
                 raise
             except Exception as exc:
                 if not is_database_outage(exc):
-                    raise
+                    # Raised from here it would become a bare 500 outside the
+                    # CORS layer, and the app could only say it could not reach
+                    # the server. As an HTTPException it keeps the CORS headers.
+                    logger.exception("unhandled error on %s %s: %s", request.method, request.url.path, exc)
+                    raise HTTPException(status_code=500, detail=SERVER_ERROR_DETAIL) from exc
                 logger.error("database unavailable on %s %s: %s", request.method, request.url.path, exc)
                 raise HTTPException(
                     status_code=503,
@@ -494,8 +503,8 @@ class _TursoConn:
 def _connect() -> _TursoConn:
     if not TURSO_URL or not TURSO_TOKEN:
         raise RuntimeError("TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be set")
-    import libsql_experimental as libsql  # type: ignore
-    return _TursoConn(libsql.connect(TURSO_URL, auth_token=TURSO_TOKEN))
+    import turso_http  # not the libsql driver: it holds the GIL and froze the server (see turso_http)
+    return _TursoConn(turso_http.connect(TURSO_URL, auth_token=TURSO_TOKEN))
 
 
 def _row(row: Any) -> Any:

@@ -6,6 +6,7 @@ import { ApiError } from '../../../lib/api';
 
 export type ErrorKind =
   | 'network'
+  | 'timeout'
   | 'rateLimit'
   | 'wrongCredentials'
   | 'emailExists'
@@ -53,7 +54,8 @@ export function classifyError(err: unknown, action: AuthAction): ErrorKind {
   if (!(err instanceof ApiError)) return 'generic';
   switch (err.status) {
     case 0:
-      return 'network';
+      // send() marks its own time limit; anything else is a failed connection.
+      return err.detail === 'timeout' ? 'timeout' : 'network';
     case 400:
       return classify400(err, action);
     case 401:

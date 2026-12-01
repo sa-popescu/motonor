@@ -1,7 +1,7 @@
 """
 Tests for auth_alerts: authentication, security hardening and alert dispatch.
 
-No network and no Turso: a stub `libsql_experimental` module hands out sqlite3
+No network and no Turso: `turso_http.connect` is replaced to hand out sqlite3
 connections to a temporary file, so the real SQL runs on SQLite. Email, web
 push and get_weather are replaced by in-memory fakes.
 
@@ -17,7 +17,6 @@ import sqlite3
 import sys
 import tempfile
 import threading
-import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -42,9 +41,9 @@ def _stub_connect(url: str, auth_token: str | None = None) -> sqlite3.Connection
     return sqlite3.connect(_DB["path"], timeout=10, check_same_thread=False)
 
 
-_libsql_stub = types.ModuleType("libsql_experimental")
-_libsql_stub.connect = _stub_connect  # type: ignore[attr-defined]
-sys.modules["libsql_experimental"] = _libsql_stub
+import turso_http  # noqa: E402
+
+turso_http.connect = _stub_connect  # type: ignore[assignment]
 
 import auth_alerts as aa  # noqa: E402
 import calibration  # noqa: E402
@@ -1171,8 +1170,25 @@ class DatabaseOutageTests(_Base):
     def test_other_failures_are_not_dressed_up_as_an_outage(self) -> None:
         # A bug must stay a loud 500, not become "try again later".
         with mock.patch.object(aa, "_connect", side_effect=ValueError("not a database problem")):
-            with self.assertRaises(ValueError):
-                self.client.get("/hazards?lat=44.43&lon=26.10")
+            with self.assertLogs("motonor", level="ERROR") as logs:
+                response = self.client.get("/hazards?lat=44.43&lon=26.10")
+        self.assertEqual(response.status_code, 500, response.text)
+        self.assertEqual(response.json()["detail"], aa.SERVER_ERROR_DETAIL)
+        self.assertIn("not a database problem", "\n".join(logs.output))
+
+    def test_a_500_keeps_the_cors_headers(self) -> None:
+        # A 500 raised outside the CORS layer reaches the app as a failed
+        # connection: "Nu am putut contacta serverul" for what is a server bug.
+        from fastapi.middleware.cors import CORSMiddleware
+
+        app = FastAPI()
+        app.add_middleware(CORSMiddleware, allow_origins=["https://motonor.bluemouse.cc"], allow_headers=["*"])
+        app.include_router(aa.router)
+        client = TestClient(app, raise_server_exceptions=False)
+        with mock.patch.object(aa, "_connect", side_effect=ValueError("not a database problem")):
+            response = client.get("/hazards?lat=44.43&lon=26.10", headers={"Origin": "https://motonor.bluemouse.cc"})
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.headers.get("access-control-allow-origin"), "https://motonor.bluemouse.cc")
 
     def test_a_statement_error_is_not_an_outage(self) -> None:
         self.assertTrue(aa.is_database_outage(self.BLOCKED))

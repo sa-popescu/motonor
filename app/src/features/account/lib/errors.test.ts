@@ -27,7 +27,8 @@ describe('classifyError', () => {
     expect(classifyError(new ApiError(400, 'Link de resetare invalid sau expirat.'), 'resetPassword')).toBe('resetLinkInvalid');
     expect(classifyError(new ApiError(400, 'Parolă incorectă.'), 'changeEmail')).toBe('wrongPassword');
     expect(classifyError(new ApiError(429, 'Prea multe cereri.'), 'requestReset')).toBe('rateLimit');
-    expect(classifyError(new ApiError(0, 'timeout'), 'login')).toBe('network');
+    expect(classifyError(new ApiError(0, 'timeout'), 'login')).toBe('timeout');
+    expect(classifyError(new ApiError(0, 'Load failed'), 'other')).toBe('network');
     expect(classifyError(new ApiError(422, 'value is not a valid email'), 'signup')).toBe('invalidInput');
     expect(classifyError(new ApiError(503, 'Serviciu temporar indisponibil'), 'login')).toBe('unavailable');
     expect(classifyError(new Error('boom'), 'login')).toBe('generic');
