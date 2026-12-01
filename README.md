@@ -238,7 +238,7 @@ Organizare: `src/lib` (API tipizat, format, scor, geo), `src/state` (sesiune, lo
 cd backend
 python tests.py                       # agregare și logica meteo de bază
 python -m unittest test_scoring       # scor v2, matricea de ploaie, cache, buget de timp
-python -m unittest test_auth_alerts   # autentificare, limite, alerte (SQLite în locul libsql)
+python -m unittest test_auth_alerts   # autentificare, limite, alerte (SQLite în locul Turso)
 python -m unittest test_route_limits  # limitele endpointului /route/multi
 python -m unittest test_meteoalarm    # parsarea CAP și potrivirea pe zonă
 python -m unittest test_sources       # stații oficiale, METAR, nowcasting ANM, starea surselor, ploaia combinată, jurnalul de verificare

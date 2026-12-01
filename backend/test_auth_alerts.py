@@ -1,7 +1,7 @@
 """
 Tests for auth_alerts: authentication, security hardening and alert dispatch.
 
-No network and no Turso: a stub `libsql_experimental` module hands out sqlite3
+No network and no Turso: `turso_http.connect` is replaced to hand out sqlite3
 connections to a temporary file, so the real SQL runs on SQLite. Email, web
 push and get_weather are replaced by in-memory fakes.
 
@@ -17,7 +17,6 @@ import sqlite3
 import sys
 import tempfile
 import threading
-import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -42,9 +41,9 @@ def _stub_connect(url: str, auth_token: str | None = None) -> sqlite3.Connection
     return sqlite3.connect(_DB["path"], timeout=10, check_same_thread=False)
 
 
-_libsql_stub = types.ModuleType("libsql_experimental")
-_libsql_stub.connect = _stub_connect  # type: ignore[attr-defined]
-sys.modules["libsql_experimental"] = _libsql_stub
+import turso_http  # noqa: E402
+
+turso_http.connect = _stub_connect  # type: ignore[assignment]
 
 import auth_alerts as aa  # noqa: E402
 import calibration  # noqa: E402

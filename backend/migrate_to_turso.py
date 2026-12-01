@@ -87,9 +87,9 @@ def connect_turso(turso_url: str, turso_token: str) -> Any:
         raise RuntimeError(
             f"Missing Turso configuration. Set {TURSO_URL_ENV} and {TURSO_TOKEN_ENV}."
         )
-    import libsql_experimental as libsql  # type: ignore
+    import turso_http
 
-    return libsql.connect(turso_url, auth_token=turso_token)
+    return turso_http.connect(turso_url, auth_token=turso_token)
 
 
 def ensure_turso_schema() -> None:

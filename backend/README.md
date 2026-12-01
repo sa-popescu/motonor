@@ -36,7 +36,7 @@ there.
 cd backend
 python -m venv .venv
 . .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install -r requirements.txt  # libsql-experimental has no Windows wheel
+pip install -r requirements.txt
 cp .env.example .env             # fill in Turso and provider keys
 uvicorn main:app --reload --port 8000
 ```
@@ -52,8 +52,9 @@ python tests.py
 python -m unittest test_scoring test_auth_alerts test_frontend_routes
 ```
 
-No network is needed. `test_auth_alerts` runs the real SQL on SQLite through a
-stub `libsql_experimental` module. On Windows set `PYTHONIOENCODING=utf-8` for
+No network is needed. `test_auth_alerts` runs the real SQL on SQLite by replacing
+`turso_http.connect`; `test_turso_http` checks the Turso client against a fake
+Hrana server. On Windows set `PYTHONIOENCODING=utf-8` for
 `tests.py`.
 
 ## Configuration
