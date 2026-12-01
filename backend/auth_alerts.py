@@ -2905,6 +2905,17 @@ def _in_quiet_hours(local_hour: int, prefs: Mapping[str, Any]) -> bool:
 # Windows push (WNS: "Ttl value conflicts with X-WNS-Cache-Policy", HTTP 400).
 PUSH_TTL_SECONDS = int(os.getenv("PUSH_TTL_SECONDS", str(6 * 3600)))
 
+# A push is one small POST. The connect timeout is short on purpose: from
+# Cloud Run, some connections to Apple's push service (web.push.apple.com,
+# every iPhone) hang until the connect timeout runs out before the next
+# address answers, and with the old single 10 s timeout one test push took
+# 13-30 s, past the 12 s the app waits (December 2026).
+PUSH_CONNECT_TIMEOUT_S = 3.05
+PUSH_READ_TIMEOUT_S = 10.0
+# A push slower than this is logged with its host, so the next slow service
+# shows up in the logs by name.
+PUSH_SLOW_LOG_S = 3.0
+
 
 def _push_error_detail(exc: Exception) -> str:
     """HTTP status plus the push service's own reason (WNS and APNs send it in headers)."""
@@ -2946,6 +2957,16 @@ def _send_push(
         },
     }
 
+    started = time.monotonic()
+    try:
+        _webpush(webpush, sub, payload, ttl, urgent)
+    finally:
+        elapsed = time.monotonic() - started
+        if elapsed >= PUSH_SLOW_LOG_S:
+            logger.warning("slow web push to %s: %.1fs", urlparse(sub["endpoint"]).hostname, elapsed)
+
+
+def _webpush(webpush: Callable[..., Any], sub: dict[str, Any], payload: dict[str, Any], ttl: int | None, urgent: bool) -> None:
     webpush(
         subscription_info=sub,
         data=json.dumps(payload),
@@ -2954,7 +2975,7 @@ def _send_push(
         ttl=PUSH_TTL_SECONDS if ttl is None else max(60, int(ttl)),
         # High urgency wakes a phone in battery saver; kept for severe weather.
         headers={"Urgency": "high"} if urgent else None,
-        timeout=10,
+        timeout=(PUSH_CONNECT_TIMEOUT_S, PUSH_READ_TIMEOUT_S),  # type: ignore[arg-type]
     )
 
 
