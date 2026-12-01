@@ -1020,6 +1020,27 @@ class DailyForecastTests(_Base):
         # A test send never uses up the day's forecast.
         self.assertEqual(self.db().execute("SELECT * FROM alert_events WHERE user_id = ?", (uid,)).fetchall(), [])
 
+    def test_a_tap_opens_the_forecast_page(self) -> None:
+        self._ready(hour=8)
+        self._run(self._utc_for_bucharest(8))
+        self.assertEqual(self.pushes[0]["data"]["url"], "/#/prognoza")
+
+    def test_the_forecast_page_gets_the_same_text_and_its_hours(self) -> None:
+        token, _ = self._ready()
+        page = self.client.get("/daily-forecast", headers=_auth(token)).json()
+        self.assertEqual(page["status"], "ok")
+        self.assertEqual(page["city"], "Bucuresti")
+        self.assertEqual(" ".join(line["text"] for line in page["sentences"]), page["body"])
+        self.assertEqual(page["sentences"][0]["kind"], "temperature")
+        self.assertEqual(len(page["hours"]), 24)
+        self.client.post("/daily-forecast/send-now", headers=_auth(token))
+        self.assertEqual(self.pushes[-1]["body"], page["body"])
+
+    def test_the_forecast_page_without_a_location(self) -> None:
+        token = self.signup("nowhere@example.com")["token"]
+        page = self.client.get("/daily-forecast", headers=_auth(token)).json()
+        self.assertEqual(page["status"], "missing_home_location")
+
     def test_dispatch_all_reports_the_daily_sends(self) -> None:
         self._ready(hour=datetime.now(aa.timezone.utc).astimezone(__import__("zoneinfo").ZoneInfo("Europe/Bucharest")).hour)
         with mock.patch.dict(os.environ, {"ALERT_DISPATCH_SECRET": "s3cret-value"}):

@@ -3184,6 +3184,7 @@ DAILY_DEFAULT_TZ = os.getenv("DAILY_FORECAST_DEFAULT_TZ", "Europe/Bucharest")
 # next ones may still send, as long as it is this close to the chosen hour.
 DAILY_CATCH_UP_HOURS = 2
 DAILY_COLUMNS = ("daily_forecast_enabled", "daily_forecast_hour", "daily_forecast_tz")
+DAILY_PAGE_URL = "/#/prognoza"
 
 
 def _has_daily_columns(conn: _TursoConn) -> bool:
@@ -3285,6 +3286,8 @@ async def _daily_event(ctx: _DispatchContext) -> dict[str, Any] | None:
         "title": digest.title,
         "body": digest.body,
         "tag": "daily-forecast",
+        # A tap opens the forecast page (app: features/daily).
+        "url": DAILY_PAGE_URL,
     }
 
 
@@ -3324,6 +3327,37 @@ async def daily_forecast_send_now(user: SessionUser = Depends(get_current_user))
         return {"ok": True, "status": "no_data", "push": 0}
     outcome = await asyncio.to_thread(_deliver_daily, ctx, ev, None)
     return {"ok": True, **outcome, "title": ev["title"], "body": ev["body"]}
+
+
+@router.get("/daily-forecast")
+async def daily_forecast_page(user: SessionUser = Depends(get_current_user)) -> dict[str, Any]:
+    """The daily forecast for the forecast page: the same text as the push,
+    sentence by sentence, and the hours it speaks about. Nothing is sent."""
+    ctx, _, reason = await asyncio.to_thread(_load_daily_context, user.user_id, user.email)
+    if ctx is None:
+        return {"ok": True, "status": reason}
+    try:
+        weather = await get_weather(ctx.lat, ctx.lon, ctx.city, OWM_API_KEY, forecast_days=2)
+    except Exception as exc:
+        logger.exception("daily forecast page failed for user %s: %s", user.user_id, exc)
+        raise HTTPException(status_code=502, detail="Prognoza nu a putut fi calculată acum.") from exc
+    now_local = _local_now(weather)
+    digest = daily_forecast.build_digest(weather, now_local, ctx.city)
+    if digest is None:
+        return {"ok": True, "status": "no_data"}
+    return {
+        "ok": True,
+        "status": "ok",
+        "city": ctx.city,
+        "lat": ctx.lat,
+        "lon": ctx.lon,
+        "local_time": now_local.isoformat(timespec="minutes"),
+        "title": digest.title,
+        "body": digest.body,
+        "sentences": digest.sentences,
+        "facts": digest.facts,
+        "hours": digest.hours,
+    }
 
 
 @router.post("/alerts/check-now")

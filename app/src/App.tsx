@@ -27,19 +27,21 @@ const NowScreen = lazy(() => import('./features/now/NowScreen'));
 const RouteScreen = lazy(() => import('./features/route/RouteScreen'));
 const MapScreen = lazy(() => import('./features/map/MapScreen'));
 const RidesScreen = lazy(() => import('./features/ride/RidesScreen'));
+const DailyForecastScreen = lazy(() => import('./features/daily/DailyForecastScreen'));
 const AccountScreen = lazy(() => import('./features/account/AccountScreen'));
 const ResetPasswordView = lazy(() => import('./features/account/ResetPasswordView'));
 const RideScreen = lazy(() => import('./features/ride/RideScreen'));
 const LiveView = lazy(() => import('./features/live/LiveView'));
 
-type View = 'drum' | 'traseu' | 'acum' | 'harta' | 'ture' | 'eu';
+type View = 'drum' | 'traseu' | 'acum' | 'harta' | 'prognoza' | 'ture' | 'eu';
 type Tab = 'drum' | 'vreme' | 'ture' | 'eu';
 type WeatherView = Extract<View, 'acum' | 'harta'>;
 
-const VIEWS: readonly View[] = ['drum', 'traseu', 'acum', 'harta', 'ture', 'eu'];
+// prognoza: the daily forecast page a tap on its notification opens.
+const VIEWS: readonly View[] = ['drum', 'traseu', 'acum', 'harta', 'prognoza', 'ture', 'eu'];
 /** Where the app opens without a link to somewhere else. */
 const HOME: View = 'acum';
-const TAB_OF: Record<View, Tab> = { drum: 'drum', traseu: 'drum', acum: 'vreme', harta: 'vreme', ture: 'ture', eu: 'eu' };
+const TAB_OF: Record<View, Tab> = { drum: 'drum', traseu: 'drum', acum: 'vreme', harta: 'vreme', prognoza: 'vreme', ture: 'ture', eu: 'eu' };
 
 function readView(): View {
   const key = window.location.hash.replace(/^#\/?/, '').split(/[/?]/)[0];
@@ -71,6 +73,7 @@ const SCREENS: Record<View, React.ComponentType<ScreenProps>> = {
   traseu: RouteScreen,
   acum: NowScreen,
   harta: MapScreen,
+  prognoza: DailyForecastScreen,
   ture: RidesScreen,
   eu: AccountScreen,
 };

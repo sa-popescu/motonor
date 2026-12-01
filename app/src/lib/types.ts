@@ -427,6 +427,22 @@ export interface Hazard {
 }
 
 /** POST /alerts/check-now: the backend reports counts, not booleans. */
+export type DailyForecastLineKind = 'temperature' | 'precipitation' | 'wind' | 'road' | 'ride';
+
+/** GET /daily-forecast: the push's text, line by line, and its 24 hours. */
+export interface DailyForecastPage {
+  status: 'ok' | 'unavailable' | 'missing_home_location' | 'no_data' | string;
+  city?: string;
+  lat?: number;
+  lon?: number;
+  /** Local time at the location when it was worked out, "YYYY-MM-DDTHH:MM". */
+  local_time?: string;
+  title?: string;
+  body?: string;
+  sentences?: Array<{ kind: DailyForecastLineKind; text: string }>;
+  hours?: HourlyWeather[];
+}
+
 export interface DailyForecastNowResponse {
   status?: string;
   push?: number;

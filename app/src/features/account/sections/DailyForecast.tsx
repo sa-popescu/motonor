@@ -77,6 +77,11 @@ export function DailyForecast({ me, pushOn }: { me: MeResponse; pushOn: boolean 
           <Button full icon="bell" busy={sending} onClick={() => void onSend()}>
             {s.dailySend}
           </Button>
+          {hasLocation && (
+            <Button full variant="ghost" icon="sun" onClick={() => (window.location.hash = '#/prognoza')}>
+              {s.dailyOpen}
+            </Button>
+          )}
         </>
       )}
     </Card>

@@ -5,6 +5,7 @@ import type {
   AuthResponse,
   CheckNowResponse,
   DailyForecastNowResponse,
+  DailyForecastPage,
   GeocodeResult,
   Hazard,
   MeResponse,
@@ -229,6 +230,8 @@ export const api = {
     json('/me/push-subscriptions', { method: 'DELETE', token, query: { endpoint } }),
   checkNow: (token: string): Promise<CheckNowResponse> =>
     json('/alerts/check-now', { method: 'POST', token, timeoutMs: PUSH_ACTION_TIMEOUT_MS }),
+  dailyForecast: (token: string, signal?: AbortSignal): Promise<DailyForecastPage> =>
+    json('/daily-forecast', { token, timeoutMs: WEATHER_TIMEOUT_MS, signal }),
   dailyForecastNow: (token: string): Promise<DailyForecastNowResponse> =>
     json('/daily-forecast/send-now', { method: 'POST', token, timeoutMs: PUSH_ACTION_TIMEOUT_MS }),
 

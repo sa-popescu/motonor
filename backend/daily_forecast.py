@@ -76,6 +76,11 @@ class Digest:
     title: str
     body: str
     facts: dict[str, Any] = field(default_factory=dict)
+    # The body's sentences one by one, for the forecast page:
+    # {"kind": temperature | precipitation | wind | road | ride, "text": ...}.
+    sentences: list[dict[str, str]] = field(default_factory=list)
+    # The hours the text speaks about, as the forecast has them.
+    hours: list[Mapping[str, Any]] = field(default_factory=list)
 
 
 def _parse(value: Any) -> datetime | None:
@@ -333,12 +338,18 @@ def build_digest(weather: Mapping[str, Any], now_local: datetime, city: str) -> 
         "from": hours[0].at.isoformat(timespec="minutes"),
         "to": (hours[-1].at + timedelta(hours=1)).isoformat(timespec="minutes"),
     }
-    sentences = [
-        _temperature(hours, now_local, facts),
-        _precipitation(hours, now_local, facts),
-        _wind(hours, now_local, facts),
-        *_road(hours, now_local, facts),
-        _ride(hours, now_local, facts),
+    lines: list[tuple[str, str | None]] = [
+        ("temperature", _temperature(hours, now_local, facts)),
+        ("precipitation", _precipitation(hours, now_local, facts)),
+        ("wind", _wind(hours, now_local, facts)),
+        *(("road", s) for s in _road(hours, now_local, facts)),
+        ("ride", _ride(hours, now_local, facts)),
     ]
-    body = " ".join(s for s in sentences if s)
-    return Digest(title=_title(city, now_local), body=body, facts=facts)
+    said = [{"kind": kind, "text": text} for kind, text in lines if text]
+    return Digest(
+        title=_title(city, now_local),
+        body=" ".join(line["text"] for line in said),
+        facts=facts,
+        sentences=said,
+        hours=[h.raw for h in hours],
+    )
