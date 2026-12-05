@@ -378,6 +378,57 @@ class FineSnowTests(unittest.TestCase):
         self.assertEqual(witnesses[1].llr, arbiter.AREA_AIRPORT_LLR)
 
 
+class ObservedDrizzleTests(unittest.TestCase):
+    """Timișoara, 5 Dec 11:00, -0.6 °C, 91%: LRTR (11.9 km) -FZDZ BR BKN002,
+    one dry ANM gauge, every provider and model dry at 1.7%: "Nu plouă" at 94%."""
+
+    TRAIAN_VUIA = {"station": "LRTR", "name": "Timişoara/Traian Vuia Arpt", "distance_km": 11.9,
+                   "wmo_code": 56, "phase": "freezing"}
+
+    def verdict(self, airport: dict) -> dict:
+        phase = arbiter.judge_phase(temperature=-0.6, humidity=91, airports=[airport],
+                                    provider_codes={"open-meteo": 3, "met-norway": 3, "pirate-weather": 45})
+        witnesses = arbiter.precipitation_witnesses(
+            providers={"open-meteo": (0.0, 3), "openweathermap": (0.0, None),
+                       "met-norway": (0.0, 3), "pirate-weather": (0.0, 45)},
+            models=(0, 7), official={"precipitation": 0.0, "distance_km": 4.6}, airport=airport,
+            humidity=91, snow_probability=phase["snow_probability"], airports=[airport])
+        return arbiter.judge_precipitation(witnesses, hour_probability=1.7, temperature=-0.6, phase=phase)
+
+    def test_freezing_drizzle_the_airport_reports_is_ice(self) -> None:
+        v = self.verdict(self.TRAIAN_VUIA)
+        self.assertEqual(v["state"], "wet")
+        self.assertEqual(v["kind"], "ice")
+        self.assertIn("burnița", v["explanation"])
+
+    def test_plain_drizzle_counts_too(self) -> None:
+        v = self.verdict({**self.TRAIAN_VUIA, "wmo_code": 51, "phase": "rain"})
+        self.assertNotEqual(v["state"], "dry")
+
+    def test_drizzle_far_away_does_not_mute_anyone(self) -> None:
+        self.assertFalse(arbiter.drizzle_observed({**self.TRAIAN_VUIA, "distance_km": 30.0}))
+        self.assertFalse(arbiter.drizzle_observed({**self.TRAIAN_VUIA, "wmo_code": 61}))
+
+    def test_rain_reported_keeps_the_models_full_weight(self) -> None:
+        dry = arbiter.precipitation_witnesses(providers={"open-meteo": (0.0, 3)},
+                                              airport={**self.TRAIAN_VUIA, "wmo_code": 61})
+        self.assertEqual(dry[-1].llr, arbiter.FORECAST_DRY_LLR)
+
+
+class MetarSkyTests(unittest.TestCase):
+    def test_snow_under_few_clouds_says_nothing_about_the_sky(self) -> None:
+        import metar
+        self.assertIsNone(metar.sky_cover({"cover": "FEW", "clouds": [{"cover": "FEW", "base": 2400}],
+                                           "wxString": "-SN BR"}))
+        self.assertIsNone(metar.sky_cover({"cover": "NSC", "clouds": [], "wxString": "-SN"}))
+
+    def test_snow_under_an_overcast_and_mist_alone_still_count(self) -> None:
+        import metar
+        self.assertEqual(metar.sky_cover({"cover": "OVC", "clouds": [{"cover": "OVC", "base": 700}],
+                                          "wxString": "-SN"})["cloud"], 1.0)
+        self.assertEqual(metar.sky_cover({"cover": "NSC", "clouds": [], "wxString": "BR"})["cloud"], 0.0)
+
+
 class MetarPhaseTests(unittest.TestCase):
     def test_phases(self) -> None:
         import metar
