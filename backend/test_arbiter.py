@@ -300,6 +300,84 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual(arbiter.judge_phase(temperature=4.0, humidity=90)["kind"], "rain")
 
 
+class FineSnowTests(unittest.TestCase):
+    """5 Dec 11:00, Rahova: -0.8 °C, 80% humidity, fine snow falling, both
+    Bucharest airports reporting -SN and the radar map purple. The WeatherXM
+    station, the Netatmo gauge and Filaret read 0 mm (a tipping bucket does not
+    see fine snow), Open-Meteo gave snow at 0.03 mm, and the app said "Nu ninge"
+    at 99% with "Înnorat" under it."""
+
+    BANEASA_SNOW = {**BANEASA, "distance_km": 11.9, "wmo_code": 71, "phase": "snow", "raw": "-SN"}
+    OTOPENI_SNOW = {"station": "LROP", "name": "Bucharest/Henri Coandă Intl", "distance_km": 19.5,
+                    "wmo_code": 71, "phase": "snow"}
+    WXM_DRY = {"precipitation": 0.0, "wmo_code": 3}
+
+    def rahova(self, airports: list[dict], wxm: dict | None = None) -> dict:
+        om = winter_now(-0.8, 80, 71, probability=18)
+        om["current"]["precipitation"] = 0.03
+        owm_now = winter_owm(600, "ninsoare ușoară", -0.8, 80)
+        owm_now.pop("snow")
+        return ws._merge_current(
+            om, owm_now, None,
+            met_norm=DRY_MET, pw_norm=DRY_PW,
+            wxm_norm=wxm if wxm is not None else self.WXM_DRY,
+            netatmo_norm={"precipitation": 0.0},
+            official_norm={"precipitation": 0.0, "distance_km": 2.8},
+            metar_obs=airports[0] if airports else None, phase_airports=airports)
+
+    def test_it_snows_when_both_airports_see_it(self) -> None:
+        current = self.rahova([self.BANEASA_SNOW, self.OTOPENI_SNOW])
+        verdict = current["verdict"]["precipitation"]
+        self.assertEqual(verdict["state"], "wet", verdict["explanation"])
+        self.assertEqual(verdict["kind"], "snow")
+        self.assertIn(current["weather_code"], arbiter.SNOW_CODES)
+        self.assertTrue(verdict["explanation"].startswith("Ninge"), verdict["explanation"])
+        self.assertIn("Pluviometrele nu prind ninsoarea fină", verdict["explanation"])
+        muted = {w["id"] for w in verdict["witnesses"] if w.get("muted")}
+        self.assertEqual(muted, {"weatherxm", "netatmo", "official"})
+
+    def test_a_dry_weatherxm_icon_does_not_hide_it(self) -> None:
+        current = self.rahova([self.BANEASA_SNOW, self.OTOPENI_SNOW], wxm={"precipitation": 0.0, "wmo_code": 3})
+        self.assertIn(current["weather_code"], arbiter.SNOW_CODES)
+
+    def test_one_airport_alone_is_not_yet_a_sure_dry(self) -> None:
+        # Otopeni not reporting: the sources really disagree, and the app must
+        # not call it a sure "Nu ninge" (that also hid the radar's note).
+        verdict = self.rahova([self.BANEASA_SNOW])["verdict"]["precipitation"]
+        self.assertNotEqual(verdict["state"], "dry", verdict["explanation"])
+        self.assertIn("ninsoare", verdict["explanation"])
+
+    def test_cold_and_grey_with_dry_airports_stays_dry(self) -> None:
+        # No one sees snow: the muted gauges do not turn the models' snow icon into "Ninge".
+        dry_baneasa = {**BANEASA, "distance_km": 4.0, "wmo_code": None, "phase": None}
+        verdict = self.rahova([dry_baneasa])["verdict"]["precipitation"]
+        self.assertEqual(verdict["state"], "dry", verdict["explanation"])
+
+    def test_the_gauges_keep_their_weight_in_rain(self) -> None:
+        witnesses = arbiter.precipitation_witnesses(providers={}, weatherxm_mm=0.0, snow_probability=2)
+        self.assertAlmostEqual(witnesses[0].llr, arbiter.LLR["weatherxm"][1], delta=0.1)
+        self.assertFalse(witnesses[0].muted)
+
+    def test_a_gauge_that_measures_something_counts_in_full_under_snow(self) -> None:
+        witnesses = arbiter.precipitation_witnesses(providers={}, weatherxm_mm=0.2, snow_probability=100)
+        self.assertEqual(witnesses[0].llr, arbiter.LLR["weatherxm"][0])
+
+    def test_a_snow_code_with_a_trace_is_a_hint_a_rain_trace_is_not(self) -> None:
+        snow, rain = arbiter.precipitation_witnesses(
+            providers={"open-meteo": (0.03, 71), "met-norway": (0.03, 61)})
+        self.assertTrue(snow.wet)
+        self.assertGreater(snow.llr, 0)
+        self.assertFalse(rain.wet)
+
+    def test_another_airport_seeing_it_adds_evidence_a_dry_one_says_nothing(self) -> None:
+        near = {**BANEASA, "wmo_code": 71}
+        witnesses = arbiter.precipitation_witnesses(
+            providers={}, airport=near,
+            airports=[near, self.OTOPENI_SNOW, {"station": "LRBV", "distance_km": 45.0, "wmo_code": None}])
+        self.assertEqual([w.id for w in witnesses], ["airport", "airport_area"])
+        self.assertEqual(witnesses[1].llr, arbiter.AREA_AIRPORT_LLR)
+
+
 class MetarPhaseTests(unittest.TestCase):
     def test_phases(self) -> None:
         import metar

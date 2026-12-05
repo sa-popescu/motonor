@@ -642,6 +642,10 @@ def _effective_display_code(
     return code
 
 
+# The light code of each kind the arbiter can say is falling.
+VERDICT_KIND_CODE = {"rain": 61, "drizzle": 51, "snow": 71, "ice": 66}
+
+
 def _code_in_phase(code: int | None, phase: str | None) -> int | None:
     """A rain code turned to snow (or back) when the weighed phase says otherwise."""
     if code is None or phase is None:
@@ -4039,8 +4043,9 @@ def _merge_current(
     # --- precipitation (physical station is ground truth here)
     om_prec = c.get("precipitation")
     owm_prec = (
-        # OWM omits "rain" when it is dry, so absence really means 0 mm.
-        owm_current.get("rain", {}).get("1h", 0.0)
+        # OWM omits "rain" when it is dry, so absence really means 0 mm. Snow
+        # comes in its own "snow" field, in water like the rain.
+        (owm_current.get("rain") or {}).get("1h", 0.0) + (owm_current.get("snow") or {}).get("1h", 0.0)
         if owm_current
         else None
     )
@@ -4077,6 +4082,19 @@ def _merge_current(
     # under a dry airport, a yard gauge alone, a radar echo over dry air.
     owm_code_raw = owm_current["weather"][0]["id"] if owm_current else None
     owm_code = _owm_id_to_wmo(owm_code_raw) if owm_code_raw is not None else None
+    # Rain or snow is weighed apart: the radar sees water, not its phase, and
+    # one airport's "-RASN" or one provider's snow icon must not decide it.
+    phase = arbiter.judge_phase(
+        temperature=temp,
+        humidity=humidity,
+        airports=phase_airports if phase_airports is not None else ([obs] if obs else []),
+        provider_codes={
+            "open-meteo": c.get("weather_code"),
+            **({"openweathermap": owm_code} if owm_current else {}),
+            **({"met-norway": met_norm.get("wmo_code")} if met_norm else {}),
+            **({"pirate-weather": pw_norm.get("wmo_code")} if pw_norm else {}),
+        },
+    )
     radar_mm = (radar_hours or {}).get(str(current_hour.get("time", ""))) if current_hour else None
     witnesses = arbiter.precipitation_witnesses(
         providers={
@@ -4097,19 +4115,9 @@ def _merge_current(
         humidity=humidity,
         learned=learned_weights,
         defaults=rain_fusion.WEIGHTS,
-    )
-    # Rain or snow is weighed apart: the radar sees water, not its phase, and
-    # one airport's "-RASN" or one provider's snow icon must not decide it.
-    phase = arbiter.judge_phase(
-        temperature=temp,
-        humidity=humidity,
-        airports=phase_airports if phase_airports is not None else ([obs] if obs else []),
-        provider_codes={
-            "open-meteo": c.get("weather_code"),
-            **({"openweathermap": owm_code} if owm_current else {}),
-            **({"met-norway": met_norm.get("wmo_code")} if met_norm else {}),
-            **({"pirate-weather": pw_norm.get("wmo_code")} if pw_norm else {}),
-        },
+        # A gauge's "dry" under snow is worth little; other airports tell how widespread it is.
+        snow_probability=phase.get("snow_probability"),
+        airports=phase_airports,
     )
     rain_verdict = arbiter.judge_precipitation(
         witnesses, hour_probability=hour_probability, temperature=temp, phase=phase)
@@ -4171,6 +4179,16 @@ def _merge_current(
     # agree with the verdict's sentence.
     # Snow is named only when something does fall; a rain code over cold air
     # with nothing falling stays a chance of rain, not a snow warning.
+    # A verdict that it falls is not left under a dry sky code (a WeatherXM
+    # icon, a provider's "overcast"): the code an observer reports, else the
+    # verdict's own kind, light.
+    if rain_verdict["state"] == "wet" and (effective_code is None or effective_code < arbiter.PRECIP_MIN_CODE):
+        observed_code = next(
+            (w["code"] for w in rain_verdict["witnesses"]
+             if w["says"] == "wet" and w["kind"] == "observation" and (w.get("code") or 0) >= arbiter.PRECIP_MIN_CODE),
+            None,
+        )
+        effective_code = observed_code or VERDICT_KIND_CODE.get(rain_verdict.get("kind") or "rain", 61)
     if phase.get("kind") == "rain" or rain_verdict["state"] != "dry":
         effective_code = _code_in_phase(effective_code, phase.get("kind"))
     # Downgrade a precip/storm code to overcast for DISPLAY when it isn't actually

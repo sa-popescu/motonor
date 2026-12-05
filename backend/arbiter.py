@@ -64,6 +64,19 @@ RADAR_MIN_HUMIDITY = 65.0
 # airport dry.
 RADAR_LIGHT_MM = 0.5
 RADAR_LIGHT_MIN_HUMIDITY = 75.0
+# Snow in a tipping-bucket gauge sits in the funnel until it melts, and light
+# snow is a few hundredths of a millimetre of water an hour, under the bucket's
+# step anyway: a gauge that reads dry while it snows has seen nothing. Its "dry"
+# keeps this share of its weight when the phase is surely snow (scaled by the
+# phase's snow probability). A gauge that does measure something still counts
+# in full. Bucharest, 5 Dec 11:00, -0.8 °C: both airports -SN, the radar purple,
+# and three dry gauges outvoted them to "Nu ninge" at 99%.
+GAUGE_DRY_IN_SNOW = 0.15
+# Other airports than the nearest one that report something falling: the
+# weather is widespread, not one shower over one field. Each adds this much,
+# fading like the phase's airports (full to 20 km, a third at 50 km). A dry
+# one farther than the nearest says nothing, as for the nearest beyond 10 km.
+AREA_AIRPORT_LLR = 1.0
 
 # Evidence, in log-odds, for (wet) and against (dry).
 LLR = {
@@ -117,6 +130,8 @@ class Witness:
     wet_count: int = 0
     set_aside: str | None = None  # why it was not believed, in Romanian
     set_aside_en: str | None = None
+    # Heard, but at less than its usual weight, and why (a gauge under snow).
+    muted: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -134,6 +149,8 @@ class Witness:
             out["wet_count"] = self.wet_count
         if self.set_aside:
             out["set_aside"] = self.set_aside
+        if self.muted:
+            out["muted"] = True
         return out
 
 
@@ -233,29 +250,37 @@ def precipitation_witnesses(
     humidity: float | None = None,
     learned: dict[str, float] | None = None,
     defaults: dict[str, float] | None = None,
+    snow_probability: float | None = None,
+    airports: list[dict[str, Any]] | None = None,
 ) -> list[Witness]:
     """Everyone who says something about rain falling now.
 
     ``providers`` maps a provider id to (its current rate in mm/h, its WMO
     code); ``models`` is (wet, answered) for the national models this hour.
+    ``snow_probability`` (0-100) is judge_phase's, for what a dry gauge is
+    worth; ``airports`` are every fresh report around (metar.within), the
+    nearest one being ``airport``.
     """
     ev = Evidence()
+    snow_share = max(0.0, min(1.0, (_num(snow_probability) or 0.0) / 100))
+    # What a gauge's "dry" is still worth: little while it surely snows.
+    dry_gauge = 1.0 - (1.0 - GAUGE_DRY_IN_SNOW) * snow_share
+    muted = dry_gauge < 0.5
+
+    def gauge(wid: str, name_ro: str, name_en: str, mm: float, wet_from: float, key: str, fade: float = 1.0) -> None:
+        wet = mm >= wet_from
+        llr = LLR[key][0] * fade if wet else LLR[key][1] * fade * dry_gauge
+        ev.add(Witness(wid, "gauge", name_ro, name_en, wet, llr, amount_mm=mm, muted=not wet and muted))
 
     if weatherxm_mm is not None:
-        wet = weatherxm_mm >= GAUGE_WET_MM
-        ev.add(Witness("weatherxm", "gauge", "stația WeatherXM", "the WeatherXM station", wet,
-                       LLR["weatherxm"][0 if wet else 1], amount_mm=weatherxm_mm))
+        gauge("weatherxm", "stația WeatherXM", "the WeatherXM station", weatherxm_mm, GAUGE_WET_MM, "weatherxm")
     if netatmo_mm is not None:
-        wet = netatmo_mm >= GAUGE_WET_MM
-        ev.add(Witness("netatmo", "gauge", "pluviometrul Netatmo", "the Netatmo gauge", wet,
-                       LLR["netatmo"][0 if wet else 1], amount_mm=netatmo_mm))
+        gauge("netatmo", "pluviometrul Netatmo", "the Netatmo gauge", netatmo_mm, GAUGE_WET_MM, "netatmo")
 
     off_mm = _num((official or {}).get("precipitation"))
     if off_mm is not None:
-        wet = off_mm >= WET_MM
         fade = _fade(_num(official.get("distance_km")), 10.0, OFFICIAL_MAX_KM, 0.3)
-        ev.add(Witness("official", "gauge", "stația ANM", "the official station", wet,
-                       LLR["official"][0 if wet else 1] * fade, amount_mm=off_mm))
+        gauge("official", "stația ANM", "the official station", off_mm, WET_MM, "official", fade)
 
     if airport:
         code = airport.get("wmo_code")
@@ -269,6 +294,22 @@ def precipitation_witnesses(
             ev.add(Witness("airport", "observation", name_ro, name_en, True, LLR["airport"][0] * fade, code=code))
         elif distance is None or distance <= AIRPORT_DRY_KM:
             ev.add(Witness("airport", "observation", name_ro, name_en, False, LLR["airport"][1], code=code))
+    nearest_station = (airport or {}).get("station")
+    for other in airports or []:
+        code = other.get("wmo_code")
+        if (nearest_station and other.get("station") == nearest_station) or code is None or code < PRECIP_MIN_CODE:
+            continue
+        if code in FOG_CODES:
+            continue
+        distance = _num(other.get("distance_km"))
+        if distance is not None and distance > PHASE_AIRPORT_MAX_KM:
+            continue
+        name = airport_name(other)
+        fade = _fade(distance, PHASE_AIRPORT_FULL_KM, PHASE_AIRPORT_MAX_KM, PHASE_AIRPORT_FAR_WEIGHT)
+        ev.add(Witness("airport_area", "observation",
+                       f"aeroportul {name}" if name else "alt aeroport",
+                       f"{name} airport" if name else "another airport",
+                       True, AREA_AIRPORT_LLR * fade, code=code))
 
     if radar_mm is not None:
         wet = radar_mm >= WET_MM
@@ -287,6 +328,11 @@ def precipitation_witnesses(
             # A code without an amount: a falling code is a weak claim, anything else dry.
             wet = code >= PRECIP_MIN_CODE and code not in FOG_CODES
             llr = FORECAST_WET_LLR[-1][1] if wet else FORECAST_DRY_LLR
+        elif code in SNOW_CODES and amount > 0:
+            # Snow is counted in water: 0.03 mm an hour is a few millimetres of
+            # fine flakes, and the provider says so with its snow code.
+            wet = True
+            llr = _forecast_wet_llr(amount)
         else:
             wet = amount >= WET_MM
             llr = _forecast_wet_llr(amount) if wet else FORECAST_DRY_LLR
@@ -570,17 +616,23 @@ def _explain(
             verb_en = {"see it": "sees it", "say dry": "says dry", "see rain": "sees rain"}.get(verb_en, verb_en)
         return _join(items_ro, "și") + " " + verb_ro, _join(items_en, "and") + " " + verb_en
 
+    snow = kind == "snow"
+    fall_ro, fall_en = ("ninsoare", "snow") if snow else ("ploaie", "rain")
+    # Gauges heard at a fraction of their weight: they cannot see fine snow.
+    muted_note = (" Pluviometrele nu prind ninsoarea fină, așa că „uscat” de la ele contează puțin.",
+                  " Rain gauges do not catch fine snow, so their \"dry\" counts for little.") \
+        if any(w.muted for w in witnesses) else ("", "")
     if state == "uncertain":
         wet_obs = [w for w in observed if w.wet]
         dry_obs = [w for w in observed if not w.wet]
         parts_ro, parts_en = [], []
         if total:
-            parts_ro.append(f"{wet_total} din {_sources_ro(total)} dau ploaie")
-            parts_en.append(f"{wet_total} of {_sources_en(total)} give rain")
+            parts_ro.append(f"{wet_total} din {_sources_ro(total)} dau {fall_ro}")
+            parts_en.append(f"{wet_total} of {_sources_en(total)} give {fall_en}")
         if wet_obs:
-            r, e = clause(named(wet_obs, "ro"), named(wet_obs, "en"), "văd ploaie", "vede ploaie", "see rain")
+            r, e = clause(named(wet_obs, "ro"), named(wet_obs, "en"), f"văd {fall_ro}", f"vede {fall_ro}", "see rain")
             parts_ro.append(r)
-            parts_en.append(e)
+            parts_en.append(e.replace("rain", fall_en))
         if dry_obs:
             r, e = clause(named(dry_obs, "ro"), named(dry_obs, "en"), "spun uscat", "spune uscat", "say dry")
             parts_ro.append(r)
@@ -589,7 +641,7 @@ def _explain(
         if parts_ro:
             ro += ": " + ", ".join(parts_ro)
             en += ": " + ", ".join(parts_en)
-        return ro + ".", en + "."
+        return ro + "." + muted_note[0], en + "." + muted_note[1]
 
     wet = state == "wet"
     backers = [w for w in observed if w.wet == wet]
@@ -625,11 +677,13 @@ def _explain(
     if not wet and len(dissent) == 1:
         d = dissent[0]
         verb = "arată" if d.kind == "gauge" else "vede" if d.kind in ("observation", "radar") else "dă"
-        ro += f" {_cap(d.name_ro)} {verb} ploaie, dar e singura sursă care spune asta."
-        en += f" {_cap(d.name_en)} gives rain, but it is the only one."
+        ro += f" {_cap(d.name_ro)} {verb} {fall_ro}, dar e singura sursă care spune asta."
+        en += f" {_cap(d.name_en)} gives {fall_en}, but it is the only one."
     for w in set_aside:
         ro += f" {_cap(w.name_ro)} vede ploaie, dar {w.set_aside}."
         en += f" {_cap(w.name_en)} sees rain, but the {w.set_aside_en}."
+    if wet:
+        ro, en = ro + muted_note[0], en + muted_note[1]
     return ro, en
 
 
@@ -638,8 +692,9 @@ def _short(state: str, kind: str, witnesses: list[Witness]) -> tuple[str, str]:
     total = sum(w.count for w in witnesses)
     wet = sum((w.wet_count if w.count > 1 else int(w.wet)) for w in witnesses)
     if state == "uncertain":
-        return (f"Semnale amestecate · {wet} din {_sources_ro(total)} dau ploaie" if total else "Semnale amestecate",
-                f"Mixed signals · {wet} of {_sources_en(total)} give rain" if total else "Mixed signals")
+        fall_ro, fall_en = ("ninsoare", "snow") if kind == "snow" else ("ploaie", "rain")
+        return (f"Semnale amestecate · {wet} din {_sources_ro(total)} dau {fall_ro}" if total else "Semnale amestecate",
+                f"Mixed signals · {wet} of {_sources_en(total)} give {fall_en}" if total else "Mixed signals")
     lead_ro, lead_en = (WET_WORD if state == "wet" else DRY_WORD)[kind]
     agree = wet if state == "wet" else total - wet
     if not total:
