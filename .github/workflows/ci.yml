@@ -40,7 +40,7 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: |
           python tests.py
-          python -m unittest test_arbiter test_audit test_scoring test_auth_alerts test_frontend_routes test_meteoalarm test_sources test_last_good test_rain_area test_calibration test_db_quota test_urban_route test_client_errors test_wet_road test_stations test_opera test_lightning test_dust test_false_precip test_road_surface test_values test_severe_alerts test_daily_forecast test_turso_http
+          python -m unittest test_arbiter test_audit test_audit_digest test_ml test_scoring test_auth_alerts test_frontend_routes test_meteoalarm test_sources test_last_good test_rain_area test_calibration test_db_quota test_urban_route test_client_errors test_wet_road test_stations test_opera test_lightning test_dust test_false_precip test_road_surface test_values test_severe_alerts test_daily_forecast test_turso_http
 
   frontend:
     name: Frontend typecheck, build and tests
