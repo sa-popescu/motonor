@@ -1,0 +1,75 @@
+name: Audit vs airports
+
+# Every 3 hours: the app's weather "now" at 8 airports against what each
+# airport's observer reports in the same hour (backend/audit_airports.py).
+# Contradictions (rain the app does not see, freezing drizzle shown as dry,
+# fog, a wrong phase) land in the run's summary and in a rolling 30-day log
+# kept in the Actions cache, uploaded with every run. The run never fails on a
+# finding: it is a record to read, not an alarm.
+#
+# Cost: 8 fresh /weather answers a run, 64 a day, each also asking the paid
+# providers once. Change AIRPORTS or the cron to spend less.
+
+on:
+  schedule:
+    - cron: '20 */3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-airports
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Restore the log
+        uses: actions/cache/restore@v6
+        with:
+          path: backend/audit-log
+          key: audit-airports-${{ github.run_id }}
+          restore-keys: audit-airports-
+
+      - name: Audit
+        run: |
+          pip install --quiet httpx
+          mkdir -p audit-log
+          python audit_airports.py --json audit-log/findings.jsonl --summary "$GITHUB_STEP_SUMMARY"
+          # Keep 30 days.
+          cutoff="$(date -u -d '30 days ago' +%Y-%m-%dT%H:%M)"
+          python - "$cutoff" <<'PY'
+          import json, sys
+          path = "audit-log/findings.jsonl"
+          keep = [l for l in open(path, encoding="utf-8") if json.loads(l)["at"] >= sys.argv[1]]
+          open(path, "w", encoding="utf-8").writelines(keep)
+          print(f"{len(keep)} findings in the last 30 days")
+          PY
+
+      - name: Keep the log
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: backend/audit-log
+          key: audit-airports-${{ github.run_id }}
+
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: audit-airports
+          path: backend/audit-log/findings.jsonl
+          retention-days: 30
+          if-no-files-found: ignore
