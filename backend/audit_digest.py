@@ -25,11 +25,16 @@ from typing import Any
 
 import httpx
 
-MODEL = "@cf/zai-org/glm-4.7-flash"
+# Gemma 4 (free plan). It thinks before it answers, so it needs room: a
+# reading costs about 30 of the 10,000 free daily Neurons. Tried on 5 Dec
+# 2026: GLM 4.7 Flash spent all its tokens thinking, and without thinking
+# its physics was wrong; Gemma was closer. Neither is a meteorologist: the
+# counts above its reading are the facts, the reading a pointer.
+MODEL = "@cf/google/gemma-4-26b-a4b-it"
 AI_URL = "https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}"
 WINDOW_H = 24
 MAX_EXAMPLES = 3
-MAX_TOKENS = 700
+MAX_TOKENS = 5000
 
 SYSTEM = (
     "Ești meteorolog și verifici o aplicație meteo pentru motocicliști din România. "
@@ -81,7 +86,7 @@ def ask_model(grouped: list[dict[str, Any]]) -> str | None:
             json={"messages": [{"role": "system", "content": SYSTEM},
                                {"role": "user", "content": json.dumps(grouped, ensure_ascii=False)}],
                   "max_tokens": MAX_TOKENS},
-            timeout=120,
+            timeout=280,
         )
         response.raise_for_status()
         result = response.json().get("result") or {}
