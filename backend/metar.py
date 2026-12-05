@@ -173,6 +173,20 @@ FEET_M = 0.3048
 _LOW_CLOUD_TOP_M, _MID_CLOUD_TOP_M = 2000.0, 6000.0
 
 
+# Snow or rain falls from a cloud that covers most of the sky. A report of it
+# under "NSC" or a few clouds names only the layers below 1500 m (or what an
+# automatic ceilometer saw straight up), not the deck it falls from: such a sky
+# says nothing, and the models decide. Bucharest, 5 Dec 11:00: LRBS "-SN BR
+# FEW024" became 19% cloud, outweighed four providers at 92-100%, and the road
+# model warmed the asphalt to 2.8 °C in sun that was not there.
+_FALLING_MIN_CLOUD = 0.75
+
+
+def _falling(wx: str | None) -> bool:
+    code = weather_code(wx)
+    return code is not None and code not in (45, 48)
+
+
 def sky_cover(report: dict[str, Any]) -> dict[str, Any] | None:
     """The cloud the report sees, as the road feels it in infrared (0..1), and how it was reported.
 
@@ -200,6 +214,8 @@ def sky_cover(report: dict[str, Any]) -> dict[str, Any] | None:
             parts.append((fraction, weight))
     if not parts:
         if cover in _CLEAR_REPORTS:
+            if _falling(report.get("wxString")):
+                return None
             return {"cloud": 0.0, "sky": cover, "sees_high": False}
         fraction = _COVER_FRACTION.get(cover)
         if fraction is None:
@@ -208,7 +224,10 @@ def sky_cover(report: dict[str, Any]) -> dict[str, Any] | None:
     clear = 1.0
     for fraction, weight in parts:
         clear *= 1 - fraction * weight
-    return {"cloud": round(1 - clear, 3), "sky": cover or None, "sees_high": True}
+    cloud = 1 - clear
+    if cloud < _FALLING_MIN_CLOUD and _falling(report.get("wxString")):
+        return None
+    return {"cloud": round(cloud, 3), "sky": cover or None, "sees_high": True}
 
 
 def _shape(report: dict[str, Any], distance: float, observed: datetime) -> dict[str, Any]:

@@ -34,6 +34,7 @@ import arbiter
 import value_arbiter
 import meteoalarm
 import metar
+import ml_models
 import official_stations
 import mtg_lightning
 import opera_radar
@@ -854,6 +855,7 @@ def scoring_metadata() -> dict[str, Any]:
         },
         # What the verification log has taught us so far, and whether it has.
         "calibration": calibration.current(rain_fusion.WEIGHTS).as_meta(),
+        "ml": ml_models.as_meta(ml_models.current()),
         # Convective air makes showers on part of the area; a frontal deck rains
         # on everything. CAPE in J/kg, inhibition as an absolute value.
         "rain_character_rule": {
@@ -1328,6 +1330,12 @@ def set_http_client(client: httpx.AsyncClient | None) -> None:
         _shared_client_loop = None
 
 
+def _ml_client() -> httpx.AsyncClient | None:
+    """The app-wide client, for ml_models' background refresh (None in tests and scripts)."""
+    shared = _shared_client
+    return shared if shared is not None and not shared.is_closed else None
+
+
 @asynccontextmanager
 async def http_client_scope() -> AsyncIterator[httpx.AsyncClient]:
     """Yield the shared client when usable here, else a short-lived one.
@@ -1781,7 +1789,9 @@ async def _fetch_openmeteo(
             "cloud_cover,visibility,is_day,cape,convective_inhibition,"
             # For the asphalt's heat balance (road_surface.py).
             "shortwave_radiation,cloud_cover_low,cloud_cover_mid,cloud_cover_high,"
-            "soil_temperature_0cm,soil_temperature_54cm"
+            "soil_temperature_0cm,soil_temperature_54cm,"
+            # The air above, for the corrections learned from the airports (ml_models.py).
+            "temperature_925hPa,temperature_850hPa,relative_humidity_925hPa,relative_humidity_850hPa"
         ),
         "daily": (
             "weather_code,temperature_2m_max,temperature_2m_min,"
@@ -3467,6 +3477,8 @@ def _rescore_hour(hour: dict[str, Any]) -> None:
                                 _dew_point_c(hour.get("temperature"), hour.get("relative_humidity")))
     frost_risk = _frost_risk(hour.get("temperature"), road_temp, dew_point,
                              hour.get("precipitation_mm"), ground_code)
+    # Freezing drizzle the airports' model expects (ml_models.py): glaze on the road.
+    frost_risk = frost_risk or bool(hour.get("freezing_drizzle_risk"))
     score = _moto_score(hour.get("feels_like"), hour.get("wind_gusts_kmh"), hour.get("precipitation_mm"),
                         hour.get("weather_code"), hour.get("precipitation_probability"),
                         visibility_m=hour.get("visibility"), frost_risk=frost_risk,
@@ -5475,8 +5487,14 @@ async def _collect_weather(
     # and how warm or cold the models run in this very cell.
     cell_id = verification.cell_key(cell)
     value_learning = calibration.values_for_cell(learned.values, cell_id) if learned else None
-    _apply_cell_temperature_bias(hourly, calibration.cell_temperature_bias(
-        learned.values if learned else None, cell_id))
+    cell_bias = calibration.cell_temperature_bias(learned.values if learned else None, cell_id)
+    # What the airports taught about the models (ml_models.py): the cell's own
+    # station bias, where the log has one, wins for the temperature.
+    if ml_models.apply(ml_models.current(_ml_client()), om_data, hourly, lat, lon, temperature=not cell_bias):
+        for hour in hourly:
+            if "ml" in hour:
+                _rescore_hour(hour)
+    _apply_cell_temperature_bias(hourly, cell_bias)
     rain_members, rain_by_source = _fuse_rain(hourly, ensemble, rain_ensemble=rain_ens_raw, pirate=pw_raw,
                                               owm_forecast=owm_forecast, met=met_raw,
                                               utc_offset_seconds=utc_offset, learned=learned)

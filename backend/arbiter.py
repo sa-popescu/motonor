@@ -77,6 +77,17 @@ GAUGE_DRY_IN_SNOW = 0.15
 # fading like the phase's airports (full to 20 km, a third at 50 km). A dry
 # one farther than the nearest says nothing, as for the nearest beyond 10 km.
 AREA_AIRPORT_LLR = 1.0
+# Drizzle an airport observer reports (and above all freezing drizzle, the
+# glaze on the road) falls from a shallow stratus deck in an inversion: a few
+# tenths of a millimetre an hour, under a tipping bucket's step, and a cloud
+# the models barely resolve. Their "dry" is the blind spot, not a second
+# opinion. While an airport within AIRPORT_MAX_KM reports drizzle, a dry gauge
+# keeps GAUGE_DRY_IN_SNOW of its weight, and the providers' and models' dry
+# (and a dry prior, made from the same models) keep NWP_DRY_UNDER_DRIZZLE.
+# Timișoara, 5 Dec 11:00, -0.6 °C: LRTR -FZDZ BR BKN002, and the app said
+# "Nu plouă" at 94% from one dry ANM gauge and four models' current blocks.
+DRIZZLE_OBSERVED_CODES = frozenset({51, 53, 55, 56, 57})
+NWP_DRY_UNDER_DRIZZLE = 0.35
 
 # Evidence, in log-odds, for (wet) and against (dry).
 LLR = {
@@ -208,6 +219,14 @@ def _fade(distance_km: float | None, full_km: float, max_km: float, floor: float
     return 1.0 - (1.0 - floor) * (distance_km - full_km) / (max_km - full_km)
 
 
+def drizzle_observed(airport: dict[str, Any] | None) -> bool:
+    """Does the nearest airport, within AIRPORT_MAX_KM, report drizzle (freezing or not) now?"""
+    if not airport or airport.get("wmo_code") not in DRIZZLE_OBSERVED_CODES:
+        return False
+    distance = _num(airport.get("distance_km"))
+    return distance is None or distance <= AIRPORT_MAX_KM
+
+
 def radar_rain_plausible(radar_mm: float | None, humidity: float | None) -> bool:
     """False when the radar's rain falls into air too dry for it to reach the ground.
 
@@ -265,6 +284,11 @@ def precipitation_witnesses(
     snow_share = max(0.0, min(1.0, (_num(snow_probability) or 0.0) / 100))
     # What a gauge's "dry" is still worth: little while it surely snows.
     dry_gauge = 1.0 - (1.0 - GAUGE_DRY_IN_SNOW) * snow_share
+    drizzle = drizzle_observed(airport)
+    if drizzle:
+        dry_gauge = min(dry_gauge, GAUGE_DRY_IN_SNOW)
+    # What the models' "dry" is still worth: little under observed drizzle.
+    dry_nwp = NWP_DRY_UNDER_DRIZZLE if drizzle else 1.0
     muted = dry_gauge < 0.5
 
     def gauge(wid: str, name_ro: str, name_en: str, mm: float, wet_from: float, key: str, fade: float = 1.0) -> None:
@@ -336,16 +360,22 @@ def precipitation_witnesses(
         else:
             wet = amount >= WET_MM
             llr = _forecast_wet_llr(amount) if wet else FORECAST_DRY_LLR
+        if not wet:
+            llr *= dry_nwp
         ro, en = PROVIDER_NAMES.get(pid, (pid, pid))
-        ev.add(Witness(pid, "forecast", ro, en, wet, llr * _trust(pid, learned, defaults), amount_mm=amount, code=code))
+        ev.add(Witness(pid, "forecast", ro, en, wet, llr * _trust(pid, learned, defaults), amount_mm=amount, code=code,
+                       muted=not wet and drizzle))
 
     if models and models[1] > 0:
         wet_n, total = models
         share = wet_n / total
         wet_llr, dry_llr = LLR["models"]
         llr = (wet_llr if share >= 0.5 else -dry_llr) * (2 * share - 1)
+        if share < 0.5:
+            llr *= dry_nwp
         ev.add(Witness("models", "models", "modelele naționale", "the national models", share >= 0.5,
-                       llr * _trust("models", learned, defaults), count=total, wet_count=wet_n))
+                       llr * _trust("models", learned, defaults), count=total, wet_count=wet_n,
+                       muted=share < 0.5 and drizzle))
     return ev.witnesses
 
 
@@ -619,9 +649,14 @@ def _explain(
     snow = kind == "snow"
     fall_ro, fall_en = ("ninsoare", "snow") if snow else ("ploaie", "rain")
     # Gauges heard at a fraction of their weight: they cannot see fine snow.
-    muted_note = (" Pluviometrele nu prind ninsoarea fină, așa că „uscat” de la ele contează puțin.",
-                  " Rain gauges do not catch fine snow, so their \"dry\" counts for little.") \
-        if any(w.muted for w in witnesses) else ("", "")
+    if not any(w.muted for w in witnesses):
+        muted_note = ("", "")
+    elif kind in ("drizzle", "ice"):
+        muted_note = (" Pluviometrele și modelele nu prind burnița fină, așa că „uscat” de la ele contează puțin.",
+                      " Rain gauges and models miss fine drizzle, so their \"dry\" counts for little.")
+    else:
+        muted_note = (" Pluviometrele nu prind ninsoarea fină, așa că „uscat” de la ele contează puțin.",
+                      " Rain gauges do not catch fine snow, so their \"dry\" counts for little.")
     if state == "uncertain":
         wet_obs = [w for w in observed if w.wet]
         dry_obs = [w for w in observed if not w.wet]
@@ -717,6 +752,9 @@ def judge_precipitation(
     prior = (
         _logit(float(hour_probability) / 100) if hour_probability is not None else _logit(PRIOR_WITHOUT_FORECAST)
     ) * PRIOR_SHARE
+    # The hour's chance is the models' too: blind to the drizzle an airport reports.
+    if prior < 0 and any(w.wet and w.kind == "observation" and w.code in DRIZZLE_OBSERVED_CODES for w in witnesses):
+        prior *= NWP_DRY_UNDER_DRIZZLE
     total = prior + sum(w.llr for w in witnesses)
     p = _sigmoid(total)
     state = "wet" if p >= WET_AT else "dry" if p <= DRY_AT else "uncertain"

@@ -1,0 +1,55 @@
+name: Learn from the airports
+
+# Once a week: a year of METAR reports from Romania's airports against what
+# Open-Meteo forecast for the same hours (backend/ml_train.py). The learned
+# corrections (temperature, wind, freezing drizzle) go to the release
+# "ml-models" as models.json, which the API loads once a day
+# (backend/ml_models.py). Free: public data, a public repository's minutes.
+# A failed run changes nothing: the API keeps the last good file.
+
+on:
+  schedule:
+    - cron: '40 2 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ml-train
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Train
+        run: |
+          pip install --quiet numpy scikit-learn httpx
+          python ml_train.py --out models.json
+          python - <<'PY'
+          import json
+          m = json.load(open("models.json"))
+          lines = ["### Learned from the airports", "", f"Window {m['window'][0]} .. {m['window'][1]}, "
+                   f"{len(m['stations'])} airports.", "", "```", json.dumps(m["metrics"], indent=1), "```"]
+          open(__import__("os").environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(lines) + "\n")
+          PY
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view ml-models >/dev/null 2>&1 || \
+            gh release create ml-models --title "Learned corrections (ml_models.py)" \
+              --notes "Updated every week by the ml-train workflow. The API reads models.json from here." --latest=false
+          gh release upload ml-models models.json --clobber
