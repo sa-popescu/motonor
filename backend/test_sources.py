@@ -110,37 +110,78 @@ class MetarTests(unittest.TestCase):
         # A storm beats the freezing drizzle reported with it.
         self.assertEqual(metar.weather_code("-FZDZ TS"), 95)
 
-    def test_a_failed_refresh_keeps_the_last_reports(self) -> None:
-        import asyncio
+    @staticmethod
+    def _fresh(wx: str = "-SN") -> list[dict]:
+        now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        return [{"icaoId": "LRBS", "wxString": wx, "reportTime": now.isoformat().replace("+00:00", "Z")}]
+
+    @staticmethod
+    def _patched(api, text=None, stored=None):
         from unittest import mock
+
+        async def fake_api(client, user_agent):
+            return next(api)
+
+        async def fake_text(client, user_agent):
+            return next(text) if text else None
+
+        async def fake_load(cell, days):
+            return stored
+
+        return (mock.patch.object(metar, "fetch", fake_api), mock.patch.object(metar, "fetch_text", fake_text),
+                mock.patch.object(ws.last_good, "load", fake_load))
+
+    def run_reports(self, api, text=None, stored=None):
+        import asyncio
+        a, b, c = self._patched(api, text, stored)
+        with a, b, c:
+            return asyncio.run(ws._metar_reports(None, "ua"))
+
+    def test_a_failed_refresh_keeps_the_last_reports(self) -> None:
         ws.clear_caches()
-        good = [{"icaoId": "LRBS", "wxString": "-SN"}]
+        good = self._fresh()
         answers = iter([good, None])
-
-        async def fake_fetch(client, user_agent):
-            return next(answers)
-
-        with mock.patch.object(metar, "fetch", fake_fetch):
-            self.assertEqual(asyncio.run(ws._metar_reports(None, "ua")), good)
-            ws._forecast_cache.clear()
-            self.assertEqual(asyncio.run(ws._metar_reports(None, "ua")), good)
+        self.assertEqual(self.run_reports(answers, iter([None])), good)
+        ws._forecast_cache.clear()
+        self.assertEqual(self.run_reports(answers, iter([None])), good)
         ws.clear_caches()
 
     def test_a_cold_process_falls_back_to_the_stored_reports(self) -> None:
-        import asyncio
-        from unittest import mock
         ws.clear_caches()
-        kept = [{"icaoId": "LRBS", "wxString": "-SN"}]
-
-        async def failing_fetch(client, user_agent):
-            return None
-
-        async def stored(cell, days):
-            return (0.0, {"reports": kept}) if cell == ws.METAR_STORE_CELL else None
-
-        with mock.patch.object(metar, "fetch", failing_fetch), mock.patch.object(ws.last_good, "load", stored):
-            self.assertEqual(asyncio.run(ws._metar_reports(None, "ua")), kept)
+        kept = self._fresh()
+        self.assertEqual(self.run_reports(iter([None]), iter([None]), stored=(0.0, {"reports": kept})), kept)
         ws.clear_caches()
+
+    def test_an_empty_answer_falls_back_to_the_text_server(self) -> None:
+        # 6 Dec 22:00: the data API gave the server nothing fresh while every airport reported -SN.
+        ws.clear_caches()
+        text = self._fresh("-SN BR")
+        self.assertEqual(self.run_reports(iter([[]]), iter([text])), text)
+        ws.clear_caches()
+
+    def test_a_stale_stored_list_is_not_used(self) -> None:
+        ws.clear_caches()
+        old = [{"icaoId": "LRBS", "wxString": "-SN", "reportTime": "2026-01-01T00:00:00Z"}]
+        self.assertEqual(self.run_reports(iter([[]]), iter([None]), stored=(0.0, {"reports": old})), [])
+        ws.clear_caches()
+
+    def test_station_text_reads_like_the_data_api(self) -> None:
+        report = metar.parse_text("2026/12/06 22:00\n"
+                                  "LRBS 062200Z 22005KT 4000 -SN BR SCT005 OVC011 M02/M03 Q1037 NOSIG\n")
+        assert report is not None
+        self.assertEqual(report["wxString"], "-SN BR")
+        self.assertEqual(report["cover"], "OVC")
+        self.assertEqual(report["clouds"][0], {"cover": "SCT", "base": 500})
+        self.assertAlmostEqual(metar.visibility_m(report["visib"]), 4000, delta=10)
+        self.assertEqual(report["reportTime"], "2026-12-06T22:00:00Z")
+        obs = metar.nearest([report], 44.404, 26.058, now=datetime(2026, 12, 6, 22, 10, tzinfo=timezone.utc))
+        assert obs is not None
+        self.assertEqual((obs["station"], obs["wmo_code"]), ("LRBS", 71))
+        cavok = metar.parse_text("2026/12/06 22:00\nLROP 062200Z 23004KT CAVOK M02/M02 Q1037 NOSIG")
+        assert cavok is not None
+        self.assertIsNone(cavok["wxString"])
+        self.assertEqual(cavok["cover"], "CAVOK")
+        self.assertIsNone(metar.parse_text("garbage"))
 
     def test_visibility_in_metres(self) -> None:
         self.assertEqual(metar.visibility_m("6+"), 10_000)

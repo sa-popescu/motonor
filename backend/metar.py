@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -150,6 +151,112 @@ async def fetch(client: httpx.AsyncClient, user_agent: str) -> list[dict[str, An
         logger.warning("METAR fetch failed: %s", exc)
         return None
     return data if isinstance(data, list) else None
+
+
+# The same reports as plain text from NOAA's other server, one file per
+# station: the fallback when the data API fails or answers with nothing fresh
+# (6 Dec 22:00: every airport -SN, the API gave the server no fresh report for
+# a quarter of an hour and the app said "Nu ninge"). The text carries no
+# position, so the stations' own are kept here.
+TEXT_URL = "https://tgftp.nws.noaa.gov/data/observations/metar/stations/{}.TXT"
+STATION_INFO: dict[str, tuple[float, float, str]] = {
+    "LRAR": (46.176, 21.264, "Arad Intl"),
+    "LRBC": (46.522, 26.91, "Bacău Intl"),
+    "LRBM": (47.658, 23.47, "Baia Mare Arpt"),
+    "LRBS": (44.511, 26.078, "Bucharest/Băneasa Intl"),
+    "LRBV": (45.706, 25.524, "Brașov-Ghimbav Intl"),
+    "LRCK": (44.362, 28.488, "Constanta/Kogălniceanu Arpt"),
+    "LRCL": (46.783, 23.676, "Cluj-Napoca Intl"),
+    "LRCS": (45.42, 22.253, "Caransebeș Arpt"),
+    "LRCV": (44.31, 23.867, "Craiova Arpt"),
+    "LRIA": (47.164, 27.627, "Iaşi Intl"),
+    "LROD": (47.036, 21.896, "Oradea Intl"),
+    "LROP": (44.572, 26.102, "Bucharest/Coandă Intl"),
+    "LRSB": (45.789, 24.091, "Sibiu Intl"),
+    "LRSM": (47.703, 22.886, "Satu Mare Arpt"),
+    "LRSV": (47.686, 26.354, "Suceava/Salcea Arpt"),
+    "LRTC": (45.065, 28.716, "Tulcea Arpt"),
+    "LRTM": (46.468, 24.421, "Targu Mures Arpt"),
+    "LRTR": (45.811, 21.333, "Timişoara/Traian Vuia Arpt"),
+}
+_WX_GROUP = re.compile(r"^VC(?:SH|TS|FG)$|^(?:[+-]|VC)?(?:MI|PR|BC|DR|BL|SH|TS|FZ)?(?:DZ|RA|SN|SG|IC|PL|GR|GS|UP|BR|FG|FU|VA|DU|SA|HZ|PO|SQ|FC|SS|DS)+$")
+_CLOUD_GROUP = re.compile(r"^(FEW|SCT|BKN|OVC|VV)(\d{3}|///)")
+_COVER_ORDER = ("FEW", "SCT", "BKN", "OVC")
+
+
+def parse_text(text: str) -> dict[str, Any] | None:
+    """A station file (date line, then the report) as the data API's fields, or None."""
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    try:
+        when = datetime.strptime(lines[0], "%Y/%m/%d %H:%M").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    raw = " ".join(lines[1:])
+    tokens = raw.split()
+    if not tokens or tokens[0] not in STATION_INFO:
+        return None
+    station = tokens[0]
+    lat, lon, name = STATION_INFO[station]
+    wx: list[str] = []
+    clouds: list[dict[str, Any]] = []
+    visib: Any = None
+    cover: str | None = None
+    for token in tokens[2:]:
+        if token in ("NOSIG", "BECMG", "TEMPO", "RMK"):
+            break
+        if token == "CAVOK":
+            visib, cover = "6+", "CAVOK"
+        elif token in ("NSC", "NCD", "SKC", "CLR"):
+            cover = cover or token
+        elif re.fullmatch(r"\d{4}", token) and visib is None:
+            metres = int(token)
+            visib = "6+" if metres >= 9999 else round(metres / STATUTE_MILE_M, 2)
+        elif (m := _CLOUD_GROUP.match(token)):
+            kind, base = m.group(1), m.group(2)
+            if kind == "VV":
+                kind = "OVC"
+            clouds.append({"cover": kind, "base": int(base) * 100 if base.isdigit() else None})
+        elif _WX_GROUP.match(token):
+            wx.append(token)
+    if clouds:
+        cover = max((c["cover"] for c in clouds), key=_COVER_ORDER.index)
+    return {
+        "icaoId": station, "name": name, "lat": lat, "lon": lon,
+        "reportTime": when.isoformat().replace("+00:00", "Z"),
+        "wxString": " ".join(wx) or None, "visib": visib, "clouds": clouds, "cover": cover,
+        "rawOb": f"METAR {raw}",
+    }
+
+
+async def fetch_text(client: httpx.AsyncClient, user_agent: str) -> list[dict[str, Any]] | None:
+    """Every station's latest report from the text server, or None when none came."""
+    import asyncio
+
+    async def one(station: str) -> dict[str, Any] | None:
+        try:
+            response = await client.get(TEXT_URL.format(station), timeout=FETCH_TIMEOUT_S,
+                                        headers={"User-Agent": user_agent})
+            response.raise_for_status()
+            return parse_text(response.text)
+        except (httpx.HTTPError, ValueError):
+            return None
+
+    found = [r for r in await asyncio.gather(*(one(s) for s in STATIONS)) if r]
+    if not found:
+        logger.warning("METAR text fallback found nothing")
+    return found or None
+
+
+def fresh(reports: list[dict[str, Any]] | None, now: datetime | None = None) -> bool:
+    """Does the list hold at least one report young enough to be "now"?"""
+    moment = now or datetime.now(timezone.utc)
+    for report in reports or []:
+        observed = _report_time(report)
+        if observed is not None and (moment - observed).total_seconds() <= MAX_AGE_S:
+            return True
+    return False
 
 
 def _report_time(report: dict[str, Any]) -> datetime | None:
