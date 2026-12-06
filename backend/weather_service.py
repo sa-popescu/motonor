@@ -1523,19 +1523,46 @@ _metar_last: list[dict[str, Any]] | None = None
 # while both reported -SN). The list is also kept in Turso (last_good, under
 # its own cell) and read in parallel with the fetch while the process has none.
 METAR_STORE_CELL = "metar"
+# An answer with no fresh report is asked again after this, not after TTL_METAR_S.
+METAR_RETRY_TTL_S = 60
+# After this long without a fresh list from the data API, the text server is asked too.
+METAR_TEXT_AFTER_S = 2.5
 
 
 async def _metar_reports(client: httpx.AsyncClient, user_agent: str) -> list[dict[str, Any]] | None:
     global _metar_last
     stored_task = asyncio.ensure_future(last_good.load(METAR_STORE_CELL, 0)) if _metar_last is None else None
-    reports = await _cached_optional("METAR", ("metar",), _with_ttl(
-        lambda: metar.fetch(client, user_agent), TTL_METAR_S), wait_s=METAR_BUDGET_S)
-    if reports is not None:
+
+    async def from_api() -> tuple[Any, float]:
+        found = await metar.fetch(client, user_agent)
+        # Nothing fresh in it (an empty answer, an outage): asked again soon.
+        return found, TTL_METAR_S if metar.fresh(found) else METAR_RETRY_TTL_S
+
+    async def from_text() -> tuple[Any, float]:
+        found = await metar.fetch_text(client, user_agent)
+        return found, TTL_METAR_S if metar.fresh(found) else METAR_RETRY_TTL_S
+
+    # The data API first; when it has not answered with something fresh after
+    # METAR_TEXT_AFTER_S, the text server is asked alongside it, and the first
+    # fresh list wins. Both stay inside METAR_BUDGET_S.
+    api = asyncio.ensure_future(_cached_optional("METAR", ("metar",), from_api, wait_s=METAR_BUDGET_S))
+    await asyncio.wait({api}, timeout=METAR_TEXT_AFTER_S)
+    reports = api.result() if api.done() else None
+    if not metar.fresh(reports):
+        text = asyncio.ensure_future(_cached_optional(
+            "METAR text", ("metar-text",), from_text, wait_s=METAR_BUDGET_S - METAR_TEXT_AFTER_S))
+        pending = {text} | ({api} if not api.done() else set())
+        while pending and not metar.fresh(reports):
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                found = task.result()
+                if metar.fresh(found) or reports is None:
+                    reports = found
+    if metar.fresh(reports):
         if stored_task is not None:
             stored_task.cancel()
         _metar_last = reports
-        if reports:
-            last_good.remember(METAR_STORE_CELL, 0, time.time(), {"reports": reports})
+        last_good.remember(METAR_STORE_CELL, 0, time.time(), {"reports": reports})
         return reports
     if stored_task is not None:
         try:
@@ -1543,9 +1570,11 @@ async def _metar_reports(client: httpx.AsyncClient, user_agent: str) -> list[dic
         except Exception:  # the safety net must never cost the answer
             stored = None
         kept = (stored[1] or {}).get("reports") if stored else None
-        if isinstance(kept, list) and _metar_last is None:
+        if isinstance(kept, list) and metar.fresh(kept):
             _metar_last = kept
-    return _metar_last
+    if metar.fresh(_metar_last):
+        return _metar_last
+    return reports if reports is not None else _metar_last
 
 
 def _resolve_met_user_agent(explicit: str | None) -> str:
@@ -5436,7 +5465,8 @@ def _source_status(
     raw, obs = airports
     out.append({
         "id": "metar",
-        "status": "used" if obs else ("none-nearby" if raw is not None else "no-data"),
+        # A list without one fresh report is an outage, not a quiet sky.
+        "status": "used" if obs else ("none-nearby" if metar.fresh(raw) else "stale" if raw is not None else "no-data"),
         "station": (obs.get("name") or obs.get("station")) if obs else None,
         "distance_km": obs.get("distance_km") if obs else None,
         "observed_at": obs.get("observed_at") if obs else None,
