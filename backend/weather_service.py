@@ -3446,6 +3446,62 @@ def _sync_current_hour(om_data: dict, hourly: list[dict], current: dict) -> None
 
 
 # ---------------------------------------------------------------------------
+# Observed precipitation carried into the next hours (persistence)
+# ---------------------------------------------------------------------------
+# What an observer sees falling now goes on falling for a while: steady snow,
+# rain or drizzle from a stratus deck lasts hours, a shower less. The models
+# that missed it now (the reason the arbiter had to overrule them) miss it in
+# the next hours too, so the hourly row cannot drop back to their 2% at the
+# next full hour. The verdict's chance is carried forward, faded per hour; an
+# hour the models already make wetter keeps its own. Bucharest, 6 Dec 18:30:
+# both airports -SN for five hours, the app "Ninge" now and "Înnorat" 4% at
+# the next hour.
+PERSIST_STEADY = (0.85, 0.7, 0.5)
+PERSIST_SHOWER = (0.5, 0.25)
+# From this carried chance on, the hour shows what falls, not just the cloud.
+PERSIST_SHOW_AT = 50
+
+
+def _carry_observed_precip(om_data: dict, hourly: list[dict], current: dict) -> None:
+    """Carry an observed rain or snow into the next hours, in place."""
+    verdict = ((current.get("verdict") or {}).get("precipitation")) or {}
+    if verdict.get("state") != "wet" or not verdict.get("observed"):
+        return
+    index = _current_hour_index(om_data, [str(h.get("time", "")) for h in hourly])
+    if index is None:
+        return
+    seen = [w.get("code") for w in verdict.get("witnesses") or []
+            if w.get("says") == "wet" and w.get("kind") == "observation" and w.get("code") is not None]
+    shower = bool(seen) and all(code >= 80 for code in seen)
+    kind = verdict.get("kind") or "rain"
+    p_now = float(verdict.get("probability") or 0)
+    for step, fade in enumerate(PERSIST_SHOWER if shower else PERSIST_STEADY, start=1):
+        if index + step >= len(hourly):
+            break
+        hour = hourly[index + step]
+        carried = round(p_now * fade)
+        if carried <= (hour.get("precipitation_probability") or 0):
+            continue
+        hour["precipitation_probability"] = carried
+        hour["persisted"] = True
+        code = hour.get("weather_code")
+        if carried >= PERSIST_SHOW_AT and (code is None or code < arbiter.PRECIP_MIN_CODE or code in FOG_CODES):
+            wanted = VERDICT_KIND_CODE.get(kind, 61)
+            if kind in ("rain", "snow"):
+                phase = arbiter.hour_phase(hour.get("temperature"), hour.get("relative_humidity"), wanted)
+                wanted = VERDICT_KIND_CODE.get(phase or kind, wanted)
+            code = wanted
+            hour["weather_code"] = code
+            if (hour.get("precipitation_mm") or 0) < CODE_ACTIVE_MIN_AMOUNT_MM:
+                hour["precipitation_mm"] = CODE_ACTIVE_MIN_AMOUNT_MM
+                hour["rain_intensity"] = _rain_intensity(CODE_ACTIVE_MIN_AMOUNT_MM)
+        hour["icon"] = _wmo_icon(code)
+        hour["description"] = _display_description(code, hour.get("precipitation_mm"), carried,
+                                                   hour.get("rain_character"), hour.get("rain_extent"))
+        _rescore_hour(hour)
+
+
+# ---------------------------------------------------------------------------
 # Measured correction carried into the next hours
 # ---------------------------------------------------------------------------
 # When a station measures the air right now, the gap between it and the
@@ -5553,6 +5609,7 @@ async def _collect_weather(
     )
     current.pop("_score_inputs", None)
     _sync_current_hour(om_data, hourly, current)
+    _carry_observed_precip(om_data, hourly, current)
     _strip_private(hourly)
     lightning = _corroborated_lightning(lightning, current)
     if _verification_sink is not None:
