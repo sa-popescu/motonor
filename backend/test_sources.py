@@ -126,6 +126,22 @@ class MetarTests(unittest.TestCase):
             self.assertEqual(asyncio.run(ws._metar_reports(None, "ua")), good)
         ws.clear_caches()
 
+    def test_a_cold_process_falls_back_to_the_stored_reports(self) -> None:
+        import asyncio
+        from unittest import mock
+        ws.clear_caches()
+        kept = [{"icaoId": "LRBS", "wxString": "-SN"}]
+
+        async def failing_fetch(client, user_agent):
+            return None
+
+        async def stored(cell, days):
+            return (0.0, {"reports": kept}) if cell == ws.METAR_STORE_CELL else None
+
+        with mock.patch.object(metar, "fetch", failing_fetch), mock.patch.object(ws.last_good, "load", stored):
+            self.assertEqual(asyncio.run(ws._metar_reports(None, "ua")), kept)
+        ws.clear_caches()
+
     def test_visibility_in_metres(self) -> None:
         self.assertEqual(metar.visibility_m("6+"), 10_000)
         self.assertEqual(metar.visibility_m(0.25), 402)

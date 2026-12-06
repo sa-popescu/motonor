@@ -1518,13 +1518,33 @@ METAR_BUDGET_S = metar.FETCH_TIMEOUT_S + 0.5
 _metar_last: list[dict[str, Any]] | None = None
 
 
+# A fresh process has no last list, and that is when the fetch is slowest
+# (Rahova, 6 Dec 21:10: the first answer after a deploy still had no airport
+# while both reported -SN). The list is also kept in Turso (last_good, under
+# its own cell) and read in parallel with the fetch while the process has none.
+METAR_STORE_CELL = "metar"
+
+
 async def _metar_reports(client: httpx.AsyncClient, user_agent: str) -> list[dict[str, Any]] | None:
     global _metar_last
+    stored_task = asyncio.ensure_future(last_good.load(METAR_STORE_CELL, 0)) if _metar_last is None else None
     reports = await _cached_optional("METAR", ("metar",), _with_ttl(
         lambda: metar.fetch(client, user_agent), TTL_METAR_S), wait_s=METAR_BUDGET_S)
     if reports is not None:
+        if stored_task is not None:
+            stored_task.cancel()
         _metar_last = reports
+        if reports:
+            last_good.remember(METAR_STORE_CELL, 0, time.time(), {"reports": reports})
         return reports
+    if stored_task is not None:
+        try:
+            stored = await stored_task
+        except Exception:  # the safety net must never cost the answer
+            stored = None
+        kept = (stored[1] or {}).get("reports") if stored else None
+        if isinstance(kept, list) and _metar_last is None:
+            _metar_last = kept
     return _metar_last
 
 
