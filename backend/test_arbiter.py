@@ -446,6 +446,27 @@ class ObservedLightSnowTests(unittest.TestCase):
         radar = next(w for w in v["witnesses"] if w["id"] == "radar")
         self.assertTrue(radar.get("muted"))
 
+    def test_one_airport_alone_is_enough_for_steady_light_snow(self) -> None:
+        # 14:00: Otopeni stopped reporting it, Băneasa still -SN OVC010.
+        v = self.verdict(self.BANEASA, [self.BANEASA, {**self.OTOPENI, "wmo_code": 3}])
+        self.assertEqual(v["state"], "wet", v["explanation"])
+        self.assertEqual(v["kind"], "snow")
+
+    def test_steady_snow_holds_to_20_km_a_shower_fades(self) -> None:
+        steady = arbiter.precipitation_witnesses(providers={}, airport={**self.BANEASA, "distance_km": 18.0})
+        shower = arbiter.precipitation_witnesses(
+            providers={}, airport={**self.BANEASA, "distance_km": 18.0, "wmo_code": 85})
+        self.assertEqual(steady[0].llr, arbiter.LLR["airport"][0])
+        self.assertLess(shower[0].llr, arbiter.LLR["airport"][0])
+
+    def test_a_yard_gauge_under_snow_counts_less_than_an_official_one(self) -> None:
+        ws_ = arbiter.precipitation_witnesses(
+            providers={}, weatherxm_mm=0.0, official={"precipitation": 0.0, "distance_km": 5.0},
+            snow_probability=100)
+        by_id = {w.id: w for w in ws_}
+        self.assertAlmostEqual(by_id["weatherxm"].llr, arbiter.LLR["weatherxm"][1] * arbiter.PRIVATE_GAUGE_DRY_IN_SNOW)
+        self.assertAlmostEqual(by_id["official"].llr, arbiter.LLR["official"][1] * arbiter.GAUGE_DRY_IN_SNOW)
+
     def test_light_snow_far_away_mutes_nobody(self) -> None:
         far = {**self.BANEASA, "distance_km": 30.0}
         self.assertFalse(arbiter.shallow_precip_observed(far))
