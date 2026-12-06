@@ -53,6 +53,10 @@ GAUGE_WET_MM = 0.05
 AIRPORT_DRY_KM = 10.0
 AIRPORT_MAX_KM = 20.0
 AIRPORT_FAR_WEIGHT = 0.4
+# Showers are local, but steady rain, drizzle or snow (no SH in the METAR)
+# falls from a deck that covers the whole area: the nearest airport's report
+# of it holds in full out to AIRPORT_MAX_KM.
+STRATIFORM_CODES = frozenset(range(51, 80))
 # Official stations report the last full hour, often from farther away.
 OFFICIAL_MAX_KM = 40.0
 # Radar rain over air drier than this rarely lands (virga, false echoes).
@@ -72,6 +76,11 @@ RADAR_LIGHT_MIN_HUMIDITY = 75.0
 # in full. Bucharest, 5 Dec 11:00, -0.8 °C: both airports -SN, the radar purple,
 # and three dry gauges outvoted them to "Nu ninge" at 99%.
 GAUGE_DRY_IN_SNOW = 0.15
+# A private gauge (WeatherXM, Netatmo) is never heated: under snow its funnel
+# fills and says nothing at all, while an official gauge may be heated. Their
+# "dry" under a sure snow phase keeps only this share. Bucharest, 6 Dec 14:00:
+# LRBS -SN, and two dry yard gauges still pulled the verdict to "uncertain".
+PRIVATE_GAUGE_DRY_IN_SNOW = 0.05
 # Other airports than the nearest one that report something falling: the
 # weather is widespread, not one shower over one field. Each adds this much,
 # fading like the phase's airports (full to 20 km, a third at 50 km). A dry
@@ -312,9 +321,13 @@ def precipitation_witnesses(
     dry_nwp = NWP_DRY_UNDER_DRIZZLE if drizzle else 1.0
     muted = dry_gauge < 0.5
 
+    # An unheated yard gauge sees even less of the snow.
+    dry_private = min(dry_gauge, 1.0 - (1.0 - PRIVATE_GAUGE_DRY_IN_SNOW) * snow_share)
+
     def gauge(wid: str, name_ro: str, name_en: str, mm: float, wet_from: float, key: str, fade: float = 1.0) -> None:
         wet = mm >= wet_from
-        llr = LLR[key][0] * fade if wet else LLR[key][1] * fade * dry_gauge
+        share = dry_private if key in ("weatherxm", "netatmo") else dry_gauge
+        llr = LLR[key][0] * fade if wet else LLR[key][1] * fade * share
         ev.add(Witness(wid, "gauge", name_ro, name_en, wet, llr, amount_mm=mm, muted=not wet and muted))
 
     if weatherxm_mm is not None:
@@ -335,7 +348,8 @@ def precipitation_witnesses(
         name_ro = f"aeroportul {name}" if name else "aeroportul din apropiere"
         name_en = f"{name} airport" if name else "the nearby airport"
         if wet:
-            fade = _fade(distance, AIRPORT_DRY_KM, AIRPORT_MAX_KM, AIRPORT_FAR_WEIGHT)
+            full_km = AIRPORT_MAX_KM if code in STRATIFORM_CODES else AIRPORT_DRY_KM
+            fade = _fade(distance, full_km, AIRPORT_MAX_KM, AIRPORT_FAR_WEIGHT)
             ev.add(Witness("airport", "observation", name_ro, name_en, True, LLR["airport"][0] * fade, code=code))
         elif distance is None or distance <= AIRPORT_DRY_KM:
             ev.add(Witness("airport", "observation", name_ro, name_en, False, LLR["airport"][1], code=code))

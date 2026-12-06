@@ -110,6 +110,22 @@ class MetarTests(unittest.TestCase):
         # A storm beats the freezing drizzle reported with it.
         self.assertEqual(metar.weather_code("-FZDZ TS"), 95)
 
+    def test_a_failed_refresh_keeps_the_last_reports(self) -> None:
+        import asyncio
+        from unittest import mock
+        ws.clear_caches()
+        good = [{"icaoId": "LRBS", "wxString": "-SN"}]
+        answers = iter([good, None])
+
+        async def fake_fetch(client, user_agent):
+            return next(answers)
+
+        with mock.patch.object(metar, "fetch", fake_fetch):
+            self.assertEqual(asyncio.run(ws._metar_reports(None, "ua")), good)
+            ws._forecast_cache.clear()
+            self.assertEqual(asyncio.run(ws._metar_reports(None, "ua")), good)
+        ws.clear_caches()
+
     def test_visibility_in_metres(self) -> None:
         self.assertEqual(metar.visibility_m("6+"), 10_000)
         self.assertEqual(metar.visibility_m(0.25), 402)

@@ -1449,6 +1449,8 @@ def clear_caches() -> None:
     _geocode_cache.clear()
     _last_good.clear()
     last_good.reset_for_tests()
+    global _metar_last
+    _metar_last = None
 
 
 def _coord_key(lat: float, lon: float) -> tuple[float, float]:
@@ -1492,17 +1494,38 @@ async def _await_optional(name: str, awaitable: Awaitable[Any]) -> Any | None:
 
 
 async def _cached_optional(
-    name: str, key: Hashable, fetch: Callable[[], Awaitable[tuple[Any, float]]]
+    name: str, key: Hashable, fetch: Callable[[], Awaitable[tuple[Any, float]]],
+    wait_s: float | None = None,
 ) -> Any | None:
-    """Cached optional provider bounded by the optional-provider budget."""
+    """Cached optional provider bounded by the optional-provider budget (or ``wait_s``)."""
+    wait_s = OPTIONAL_PROVIDER_BUDGET_S if wait_s is None else wait_s
     try:
-        return await _forecast_cache.get_or_fetch(key, fetch, wait_s=OPTIONAL_PROVIDER_BUDGET_S)
+        return await _forecast_cache.get_or_fetch(key, fetch, wait_s=wait_s)
     except TimeoutError:
-        logger.info("%s did not answer within %.1fs; continuing without it",
-                    name, OPTIONAL_PROVIDER_BUDGET_S)
+        logger.info("%s did not answer within %.1fs; continuing without it", name, wait_s)
     except Exception as exc:
         logger.warning("%s failed: %s", name, _describe_error(exc))
     return None
+
+
+# The airports are the arbiter's surest witness of what falls now, and the
+# only one that sees fine snow or drizzle. aviationweather.gov sometimes takes
+# 3-6 s, and on a cold start the general budget dropped them: Bucharest, 6 Dec
+# 14:05, LRBS -SN and the first answer after a deploy had no airport at all.
+# They get the fetch's own timeout, and the last list this process read stands
+# in when a refresh fails (metar.within/nearest still drop stale reports).
+METAR_BUDGET_S = metar.FETCH_TIMEOUT_S + 0.5
+_metar_last: list[dict[str, Any]] | None = None
+
+
+async def _metar_reports(client: httpx.AsyncClient, user_agent: str) -> list[dict[str, Any]] | None:
+    global _metar_last
+    reports = await _cached_optional("METAR", ("metar",), _with_ttl(
+        lambda: metar.fetch(client, user_agent), TTL_METAR_S), wait_s=METAR_BUDGET_S)
+    if reports is not None:
+        _metar_last = reports
+        return reports
+    return _metar_last
 
 
 def _resolve_met_user_agent(explicit: str | None) -> str:
@@ -5456,8 +5479,7 @@ async def _collect_weather(
             _cached_optional("Official stations", ("official-stations", cell), _with_ttl(
                 lambda: official_stations.fetch(lat, lon, client, met_user_agent), TTL_STATIONS_S)),
             # Airports and nowcasting warnings: one answer for the whole country.
-            _cached_optional("METAR", ("metar",), _with_ttl(
-                lambda: metar.fetch(client, met_user_agent), TTL_METAR_S)),
+            _metar_reports(client, met_user_agent),
             _cached_optional("ANM nowcasting", ("anm-nowcast",), _with_ttl(
                 lambda: anm_nowcast.fetch_feed(client, met_user_agent), TTL_ANM_NOWCAST_S)),
             # Satellite lightning: shared files, like the radar's.
