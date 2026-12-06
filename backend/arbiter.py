@@ -245,15 +245,20 @@ def drizzle_observed(airport: dict[str, Any] | None) -> bool:
     return distance is None or distance <= AIRPORT_MAX_KM
 
 
-def shallow_precip_observed(airport: dict[str, Any] | None) -> bool:
+def shallow_precip_observed(airport: dict[str, Any] | None, airports: list[dict[str, Any]] | None = None) -> bool:
     """Does the nearest airport, within AIRPORT_MAX_KM, report drizzle or light snow now?
 
     What falls then comes out of a low deck the models and the radar's beam miss.
+    Two or more airports within PHASE_AIRPORT_MAX_KM reporting it count too: the
+    deck is over the whole area, even where no airport stands close by.
     """
-    if not airport or airport.get("wmo_code") not in SHALLOW_OBSERVED_CODES:
-        return False
-    distance = _num(airport.get("distance_km"))
-    return distance is None or distance <= AIRPORT_MAX_KM
+    if airport and airport.get("wmo_code") in SHALLOW_OBSERVED_CODES:
+        distance = _num(airport.get("distance_km"))
+        if distance is None or distance <= AIRPORT_MAX_KM:
+            return True
+    around = [a for a in airports or [] if a.get("wmo_code") in SHALLOW_OBSERVED_CODES
+              and (_num(a.get("distance_km")) or 0.0) <= PHASE_AIRPORT_MAX_KM]
+    return len({a.get("station") for a in around}) >= 2
 
 
 def radar_rain_plausible(radar_mm: float | None, humidity: float | None) -> bool:
@@ -317,7 +322,7 @@ def precipitation_witnesses(
         dry_gauge = min(dry_gauge, GAUGE_DRY_IN_SNOW)
     # What the models' and the radar's "dry" is still worth: little under
     # drizzle or light snow an observer sees (shallow_precip_observed).
-    drizzle = shallow_precip_observed(airport)
+    drizzle = shallow_precip_observed(airport, airports)
     dry_nwp = NWP_DRY_UNDER_DRIZZLE if drizzle else 1.0
     muted = dry_gauge < 0.5
 
@@ -798,7 +803,7 @@ def judge_precipitation(
         _logit(float(hour_probability) / 100) if hour_probability is not None else _logit(PRIOR_WITHOUT_FORECAST)
     ) * PRIOR_SHARE
     # The hour's chance is the models' too: blind to the drizzle an airport reports.
-    if prior < 0 and any(w.wet and w.id == "airport" and w.code in SHALLOW_OBSERVED_CODES for w in witnesses):
+    if prior < 0 and any(w.muted and w.kind in ("forecast", "models", "radar") for w in witnesses):
         prior *= NWP_DRY_UNDER_DRIZZLE
     total = prior + sum(w.llr for w in witnesses)
     p = _sigmoid(total)

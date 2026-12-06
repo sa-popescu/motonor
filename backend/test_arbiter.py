@@ -480,6 +480,55 @@ class ObservedLightSnowTests(unittest.TestCase):
         self.assertEqual(radar.llr, arbiter.LLR["radar"][1])
 
 
+class ObservedSnowPersistsTests(unittest.TestCase):
+    """6 Dec 18:30, Rahova: both airports -SN for five hours, the app "Ninge"
+    92% now and "Înnorat" 4% at the next full hour."""
+
+    @staticmethod
+    def hours() -> list[dict]:
+        return [{"time": f"2026-12-06T{h:02d}:00", "temperature": -2.0, "relative_humidity": 85,
+                 "feels_like": -5.0, "wind_gusts_kmh": 8.0, "precipitation_mm": 0.0,
+                 "precipitation_probability": 4.0, "weather_code": 3, "icon": "", "description": "Înnorat",
+                 "visibility": 9000, "is_day": False}
+                for h in range(18, 24)]
+
+    @staticmethod
+    def current(state: str = "wet", code: int = 71, probability: int = 92) -> dict:
+        return {"verdict": {"precipitation": {
+            "state": state, "kind": "snow", "probability": probability, "observed": state == "wet",
+            "witnesses": [{"id": "airport", "kind": "observation", "says": "wet", "code": code}]}}}
+
+    def test_steady_snow_seen_now_goes_on_in_the_next_hours(self) -> None:
+        hourly = self.hours()
+        ws._carry_observed_precip({"current": {"time": "2026-12-06T20:30"}}, hourly, self.current())
+        now, h1, h2, h3 = hourly[2:6]
+        self.assertEqual(now["weather_code"], 3)  # the hour being lived is _sync_current_hour's
+        self.assertEqual(h1["precipitation_probability"], 78)
+        self.assertIn(h1["weather_code"], arbiter.SNOW_CODES)
+        self.assertEqual(h2["precipitation_probability"], 64)
+        self.assertIn(h2["weather_code"], arbiter.SNOW_CODES)
+        self.assertEqual(h3["precipitation_probability"], 46)
+        self.assertEqual(h3["weather_code"], 3)  # under 50%: a chance, not a snowfall
+
+    def test_a_shower_fades_faster(self) -> None:
+        hourly = self.hours()
+        ws._carry_observed_precip({"current": {"time": "2026-12-06T20:30"}}, hourly, self.current(code=85))
+        self.assertEqual(hourly[3]["precipitation_probability"], 46)
+        self.assertEqual(hourly[5]["precipitation_probability"], 4.0)
+
+    def test_nothing_carried_when_dry(self) -> None:
+        hourly = self.hours()
+        ws._carry_observed_precip({"current": {"time": "2026-12-06T20:30"}}, hourly, self.current("dry"))
+        self.assertTrue(all(h["precipitation_probability"] == 4.0 for h in hourly))
+
+    def test_two_airports_around_are_a_deck_over_the_area(self) -> None:
+        far = [{"station": "LRBS", "distance_km": 32.0, "wmo_code": 71},
+               {"station": "LROP", "distance_km": 40.0, "wmo_code": 71}]
+        self.assertTrue(arbiter.shallow_precip_observed(None, far))
+        self.assertFalse(arbiter.shallow_precip_observed(None, far[:1]))
+        self.assertFalse(arbiter.shallow_precip_observed(None, [{**a, "wmo_code": 85} for a in far]))
+
+
 class MetarSkyTests(unittest.TestCase):
     def test_snow_under_few_clouds_says_nothing_about_the_sky(self) -> None:
         import metar
