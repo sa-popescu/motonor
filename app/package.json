@@ -13,9 +13,9 @@
     "test:layout": "playwright test"
   },
   "dependencies": {
-    "@fontsource/chakra-petch": "^5.3.0",
-    "@fontsource/ibm-plex-sans": "^5.3.0",
-    "maplibre-gl": "^6.19.0",
+    "@fontsource/chakra-petch": "^5.3.1",
+    "@fontsource/ibm-plex-sans": "^5.3.1",
+    "maplibre-gl": "^6.21.0",
     "qrcode-generator": "^2.0.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -27,8 +27,8 @@
     "workbox-strategies": "^7.4.1"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1",
-    "@types/react": "^19.3.0",
+    "@playwright/test": "^1.65.2",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^4.7.0",
     "typescript": "~5.9",
